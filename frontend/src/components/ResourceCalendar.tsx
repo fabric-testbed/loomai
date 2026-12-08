@@ -1,43 +1,19 @@
 'use client';
 import InAppSelect from './InAppSelect';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import * as api from '../api/client';
-import type { SiteInfo, CalendarData, CalendarSiteSlot, CalendarHostSlot, CalendarTimeSlot, NextAvailableResult, AlternativeResult } from '../types/fabric';
-import type { SliceSummary } from '../types/fabric';
+import type { SiteInfo, CalendarData, CalendarSiteSlot, CalendarHostSlot, CalendarTimeSlot } from '../types/fabric';
+import { confirmDialog } from './AppDialogProvider';
+import type { SliceData, SliceSummary } from '../types/fabric';
 import '../styles/resource-calendar.css';
+import {
+  BASE_RESOURCES, COMPONENT_FAMILIES, amount, compactCount, componentFamily, componentModels, familyLabel,
+  freeHostsText, hostRows, resourceLabel, shortHost, siteRows, summarizeSlot, summaryText,
+  earliestFit, fittingHosts, hasRequirement, hostFits, hostListText, slotsForHours,
+} from '../utils/calendarAvailability';
+import type { ResourceKey, VmRequest } from '../utils/calendarAvailability';
 
 const COMPONENT_TYPES = ['GPU', 'FPGA', 'SmartNIC', 'Storage'] as const;
-// Keys MUST match the backend calendar response (hyphen-based resource names from FABRIC orchestrator)
-const COMPONENT_MODELS: Record<string, string[]> = {
-  GPU: ['GPU-RTX6000', 'GPU-Tesla T4', 'GPU-A30', 'GPU-A40'],
-  FPGA: ['FPGA-Xilinx-U280'],
-  SmartNIC: ['SmartNIC-ConnectX-5', 'SmartNIC-ConnectX-6', 'SmartNIC-ConnectX-7'],
-  Storage: ['NVME-P4510'],
-};
-// Map backend resource key -> display label for the finder dropdown
-const COMPONENT_DISPLAY: Record<string, string> = {
-  'GPU-RTX6000': 'GPU RTX6000',
-  'GPU-Tesla T4': 'GPU Tesla T4',
-  'GPU-A30': 'GPU A30',
-  'GPU-A40': 'GPU A40',
-  'FPGA-Xilinx-U280': 'FPGA Xilinx U280',
-  'SmartNIC-ConnectX-5': 'SmartNIC ConnectX-5',
-  'SmartNIC-ConnectX-6': 'SmartNIC ConnectX-6',
-  'SmartNIC-ConnectX-7': 'SmartNIC ConnectX-7',
-  'NVME-P4510': 'NVMe P4510',
-};
-// Map backend resource key -> FABlib component model name (for finder API calls)
-const COMPONENT_TO_FABLIB: Record<string, string> = {
-  'GPU-RTX6000': 'GPU_RTX6000',
-  'GPU-Tesla T4': 'GPU_TeslaT4',
-  'GPU-A30': 'GPU_A30',
-  'GPU-A40': 'GPU_A40',
-  'FPGA-Xilinx-U280': 'FPGA_Xilinx_U280',
-  'SmartNIC-ConnectX-5': 'NIC_ConnectX_5',
-  'SmartNIC-ConnectX-6': 'NIC_ConnectX_6',
-  'SmartNIC-ConnectX-7': 'NIC_ConnectX_7',
-  'NVME-P4510': 'NVME_P4510',
-};
 const INTERVAL_OPTIONS: { value: 'hour' | 'day' | 'week'; label: string }[] = [
   { value: 'hour', label: 'Hour' },
   { value: 'day', label: 'Day' },
@@ -47,6 +23,27 @@ const INTERVAL_OPTIONS: { value: 'hour' | 'day' | 'week'; label: string }[] = [
 interface ResourceCalendarProps {
   sites: SiteInfo[];
   slices?: SliceSummary[];
+  /** Called after a draft is reserved (submitted with a future start). */
+  onSlicesChanged?: () => void;
+}
+
+const NO_REQUEST: VmRequest = { cores: 0, ram: 0, disk: 0, component: '', count: 1, site: '' };
+
+const FAILED_STATES = new Set(['StableError', 'Dead', 'Closing', 'ModifyError']);
+
+/** Why a submit with a future start did not produce a reservation; '' if it did. */
+export function reservationFailure(result: Partial<SliceData> | null | undefined): string {
+  if (!result) return 'no response';
+  const errors = (result.error_messages || []).map(e => e.message).filter(Boolean);
+  if (result.state && FAILED_STATES.has(result.state)) {
+    return errors[0] || `the slice is ${result.state}`;
+  }
+  return errors[0] || '';
+}
+
+function numberOrZero(v: string): number {
+  const n = Number(v);
+  return v && Number.isFinite(n) && n > 0 ? n : 0;
 }
 
 function formatSlotLabel(iso: string, interval: string): string {
@@ -65,47 +62,14 @@ function formatDateTime(iso: string): string {
   return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 
-/** Utilization 0-1 (0 = all free, 1 = fully used) */
-function coreUtil(site: CalendarSiteSlot | CalendarHostSlot): number {
-  if (!site.cores_capacity || site.cores_capacity <= 0) return 0;
-  return Math.max(0, Math.min(1, 1 - site.cores_available / site.cores_capacity));
-}
-
-/** Utilization for a specific component type across all matching models */
-function componentUtil(slot: CalendarSiteSlot | CalendarHostSlot, componentType: string): number {
-  const models = COMPONENT_MODELS[componentType] || [];
-  let totalCap = 0, totalAvail = 0;
-  for (const m of models) {
-    const c = slot.components?.[m];
-    if (c && c.capacity > 0) {
-      totalCap += c.capacity;
-      totalAvail += c.available;
-    }
-  }
-  if (totalCap === 0) return 0;
-  return Math.max(0, Math.min(1, 1 - totalAvail / totalCap));
-}
-
-/** Check if a slot has any capacity for a given component type */
+/** Check if a slot has any capacity for a given component family */
 function hasComponentType(slot: CalendarSiteSlot | CalendarHostSlot, componentType: string): boolean {
-  const models = COMPONENT_MODELS[componentType] || [];
-  return models.some(m => {
-    const c = slot.components?.[m];
-    return c && c.capacity > 0;
-  });
-}
-
-/** Utilization for a single specific component model key */
-function modelUtil(slot: CalendarSiteSlot | CalendarHostSlot, modelKey: string): number {
-  const c = slot.components?.[modelKey];
-  if (!c || c.capacity <= 0) return 0;
-  return Math.max(0, Math.min(1, 1 - c.available / c.capacity));
+  return amount(slot, `family:${componentType}`).total > 0;
 }
 
 /** Check if a slot has capacity for a specific model key */
 function hasModel(slot: CalendarSiteSlot | CalendarHostSlot, modelKey: string): boolean {
-  const c = slot.components?.[modelKey];
-  return !!(c && c.capacity > 0);
+  return amount(slot, modelKey).total > 0;
 }
 
 /** Check if a row passes all active filters (any slot in the row must pass) */
@@ -135,50 +99,32 @@ function passesFilters(
   return true;
 }
 
-/** Format component summary for tooltips — shows each model with capacity */
+/** Component lines for tooltips: every model with capacity, free/total. */
 function componentTooltip(slot: CalendarSiteSlot | CalendarHostSlot): string {
-  if (!slot.components) return '';
-  const parts: string[] = [];
-  // Show all components that have capacity, grouped by type
-  for (const [type, models] of Object.entries(COMPONENT_MODELS)) {
-    const modelParts: string[] = [];
-    for (const m of models) {
-      const c = slot.components[m];
-      if (c && c.capacity > 0) {
-        const label = COMPONENT_DISPLAY[m] || m;
-        modelParts.push(`  ${label}: ${c.available}/${c.capacity} free`);
-      }
-    }
-    if (modelParts.length > 0) {
-      parts.push(type + ':');
-      parts.push(...modelParts);
-    }
-  }
-  // Also show any unknown component keys from the backend
-  const knownKeys = new Set(Object.values(COMPONENT_MODELS).flat());
-  for (const [key, val] of Object.entries(slot.components)) {
-    if (!knownKeys.has(key) && val && val.capacity > 0) {
-      parts.push(`${key}: ${val.available}/${val.capacity} free`);
-    }
-  }
+  const parts = Object.entries(slot.components || {})
+    .filter(([, v]) => v && v.capacity > 0)
+    .sort(([a], [b]) => COMPONENT_FAMILIES.indexOf(componentFamily(a)) - COMPONENT_FAMILIES.indexOf(componentFamily(b)) || a.localeCompare(b))
+    .map(([k, v]) => `${resourceLabel(k)}: ${v.available}/${v.capacity} free`);
   return parts.length > 0 ? '\n' + parts.join('\n') : '';
 }
 
-/** Extract site prefix from a host name (e.g., "renc-w1.fabric-testbed.net" -> "RENC") */
-function siteFromHost(hostName: string): string {
-  const prefix = hostName.split('-')[0] || hostName;
-  return prefix.toUpperCase();
+/**
+ * Heat level for a cell (CSS classes rc-heat-*): FABRIC blues by the share
+ * that is free, deeper = more free; "full" when nothing is free, "none" where
+ * the resource does not exist.
+ */
+type HeatLevel = 'none' | 'full' | '1' | '2' | '3' | '4';
+function heatLevel(free: number, total: number): HeatLevel {
+  if (total <= 0) return 'none';
+  if (free <= 0) return 'full';
+  const share = free / total;
+  if (share >= 0.75) return '4';
+  if (share >= 0.5) return '3';
+  if (share >= 0.25) return '2';
+  return '1';
 }
 
-/** Color for utilization level — FABRIC brand color scheme */
-function utilColor(u: number): string {
-  if (u < 0.50) return 'var(--fabric-success, #008e7a)';    // Green (FABRIC teal): <50%
-  if (u < 0.75) return 'var(--fabric-warning, #ff8542)';    // Yellow/Orange (FABRIC warning): 50-75%
-  if (u < 0.90) return 'var(--cal-util-high, #e07020)';     // Deep orange: 75-90%
-  return 'var(--fabric-danger, #b00020)';                    // Red (FABRIC danger): 90-100%
-}
-
-export default function ResourceCalendar({ sites, slices = [] }: ResourceCalendarProps) {
+export default function ResourceCalendar({ sites: _sites, slices = [], onSlicesChanged }: ResourceCalendarProps) {
   const [calendarData, setCalendarData] = useState<CalendarData | null>(null);
   const [calLoading, setCalLoading] = useState(false);
   const [calError, setCalError] = useState('');
@@ -194,29 +140,32 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
   const [filterRam, setFilterRam] = useState<number | ''>('');
   const [filterDisk, setFilterDisk] = useState<number | ''>('');
   const [filterOpen, setFilterOpen] = useState(false);
-  const [colorBy, setColorBy] = useState<'cores' | 'ram' | 'disk' | string>('cores'); // heatmap color metric
+  // What the heatmap shows: cores, ram, disk, "family:GPU" or a component model key
+  const [resource, setResource] = useState<ResourceKey>('cores');
+  // Time slot the availability summary describes (index into calendar slots)
+  const [summarySlot, setSummarySlot] = useState(0);
+  const [summaryOpen, setSummaryOpen] = useState(true);
+  const [copied, setCopied] = useState(false);
 
-  // Finder state
+  // Finder: where and when one VM fits on a single host (from the calendar data)
   const [finderOpen, setFinderOpen] = useState(false);
-  const [fCores, setFCores] = useState<number | ''>('');
-  const [fRam, setFRam] = useState<number | ''>('');
-  const [fDisk, setFDisk] = useState<number | ''>('');
-  const [fGpu, setFGpu] = useState('None');
-  const [fSite, setFSite] = useState('');
-  const [finderLoading, setFinderLoading] = useState(false);
-  const [nextResult, setNextResult] = useState<NextAvailableResult | null>(null);
-  const [altResult, setAltResult] = useState<AlternativeResult | null>(null);
+  const [req, setReq] = useState<VmRequest>(NO_REQUEST);
+  const [fHours, setFHours] = useState(24);
 
   // Tooltip
   const [tooltip, setTooltip] = useState<{ x: number; y: number; text: string } | null>(null);
 
-  // Reservation scheduling state
-  const [schedOpen, setSchedOpen] = useState(false);
-  const [schedSlice, setSchedSlice] = useState('');
-  const [schedTime, setSchedTime] = useState('');
-  const [schedDuration, setSchedDuration] = useState(24);
-  const [schedAutoSubmit, setSchedAutoSubmit] = useState(true);
-  const [schedLoading, setSchedLoading] = useState(false);
+  // Reserve a future start for a draft (FABRIC advance reservation)
+  const [reserveOpen, setReserveOpen] = useState(false);
+  const [rDraft, setRDraft] = useState('');
+  const [rHours, setRHours] = useState(24);
+  const [rDays, setRDays] = useState(14);
+  const [rLoading, setRLoading] = useState(false);
+  // Windows found, tied to the inputs they were searched for
+  const [rResult, setRResult] = useState<{ key: string; windows: Array<{ start: string; end?: string }> } | null>(null);
+  const searchSeq = useRef(0);
+  const [rMessage, setRMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  // Reservations made with the earlier LoomAI-side scheduler (shown only to cancel)
   const [reservations, setReservations] = useState<api.Reservation[]>([]);
 
   // Fetch calendar data — always fetch 'all' so we can recompute site totals from hosts
@@ -249,26 +198,6 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
 
   useEffect(() => { loadReservations(); }, [loadReservations]);
 
-  const handleSchedule = useCallback(async () => {
-    if (!schedSlice || !schedTime) return;
-    setSchedLoading(true);
-    try {
-      await api.createReservation({
-        slice_name: schedSlice,
-        scheduled_time: new Date(schedTime).toISOString(),
-        duration_hours: schedDuration,
-        auto_submit: schedAutoSubmit,
-      });
-      setSchedSlice('');
-      setSchedTime('');
-      await loadReservations();
-    } catch (err: unknown) {
-      setCalError(err instanceof Error ? err.message : 'Failed to create reservation');
-    } finally {
-      setSchedLoading(false);
-    }
-  }, [schedSlice, schedTime, schedDuration, schedAutoSubmit, loadReservations]);
-
   const handleCancelReservation = useCallback(async (id: string) => {
     try {
       await api.deleteReservation(id);
@@ -276,40 +205,63 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
     } catch { /* ignore */ }
   }, [loadReservations]);
 
-  // Finder search
-  const handleFind = useCallback(async () => {
-    setFinderLoading(true);
-    setNextResult(null);
-    setAltResult(null);
-    try {
-      const params: { cores?: number; ram?: number; disk?: number; gpu?: string; site?: string } = {};
-      if (fCores) params.cores = fCores;
-      if (fRam) params.ram = fRam;
-      if (fDisk) params.disk = fDisk;
-      if (fGpu !== 'None') params.gpu = COMPONENT_TO_FABLIB[fGpu] || fGpu;
-      if (fSite) params.site = fSite;
-      const result = await api.findNextAvailable(params);
-      setNextResult(result);
+  const drafts = useMemo(() => slices.filter(s => s.state === 'Draft' && !s.read_only), [slices]);
+  const draftName = drafts.find(d => d.id === rDraft)?.name || '';
 
-      if (fSite && !result.available_now.some(a => a.site === fSite)) {
-        const altParams: { cores?: number; ram?: number; disk?: number; gpu?: string; preferred_site: string } = {
-          preferred_site: fSite,
-        };
-        if (fCores) altParams.cores = fCores;
-        if (fRam) altParams.ram = fRam;
-        if (fDisk) altParams.disk = fDisk;
-        if (fGpu !== 'None') altParams.gpu = COMPONENT_TO_FABLIB[fGpu] || fGpu;
-        try {
-          const alt = await api.getAlternatives(altParams);
-          setAltResult(alt);
-        } catch { /* ignore alternatives error */ }
-      }
+  // Results apply only to the draft, duration and range they were searched
+  // for: a response for earlier inputs is dropped, never offered for others.
+  const searchKey = `${rDraft}|${rHours}|${rDays}`;
+  const rWindows = rResult && rResult.key === searchKey ? rResult.windows : null;
+
+  const findWindows = useCallback(async () => {
+    if (!rDraft) return;
+    const seq = ++searchSeq.current;
+    const key = `${rDraft}|${rHours}|${rDays}`;
+    setRLoading(true);
+    setRMessage(null);
+    setRResult(null);
+    try {
+      const result = await api.checkSliceAvailability(rDraft, { duration_hours: rHours, days: rDays, max_results: 5 });
+      if (seq === searchSeq.current) setRResult({ key, windows: result.slots || [] });
     } catch (err: unknown) {
-      setNextResult({ available_now: [], available_soon: [], not_available: [{ site: '*', reason: err instanceof Error ? err.message : 'Search failed' }] });
+      if (seq === searchSeq.current) {
+        setRMessage({ kind: 'error', text: err instanceof Error ? err.message : 'Could not search for times' });
+      }
     } finally {
-      setFinderLoading(false);
+      if (seq === searchSeq.current) setRLoading(false);
     }
-  }, [fCores, fRam, fDisk, fGpu, fSite]);
+  }, [rDraft, rHours, rDays]);
+
+  const reserve = useCallback(async (start: string) => {
+    const end = new Date(new Date(start).getTime() + rHours * 3600000).toISOString();
+    const ok = await confirmDialog(
+      `Reserve "${draftName}" from ${formatDateTime(start)} to ${formatDateTime(end)}? `
+      + 'FABRIC holds the resources now and starts the slice at that time. The draft becomes a FABRIC slice.',
+      { title: 'Reserve a future start', confirmLabel: 'Reserve' },
+    );
+    if (!ok) return;
+    searchSeq.current++; // a search still running must not repopulate the list
+    setRLoading(true);
+    setRMessage(null);
+    try {
+      const result = await api.submitSlice(rDraft, { lease_start: start, lease_hours: rHours });
+      // Submit can return a slice FABRIC already failed (the backend returns
+      // what it has once a slice id exists): never call that reserved.
+      const failure = reservationFailure(result);
+      if (failure) {
+        setRMessage({ kind: 'error', text: `FABRIC did not reserve "${draftName}": ${failure}` });
+      } else {
+        setRMessage({ kind: 'ok', text: `Reserved. "${draftName}" starts ${formatDateTime(start)} and runs until ${formatDateTime(end)}.` });
+        setRDraft('');
+        setRResult(null);
+      }
+      onSlicesChanged?.();
+    } catch (err: unknown) {
+      setRMessage({ kind: 'error', text: err instanceof Error ? err.message : 'Reservation failed' });
+    } finally {
+      setRLoading(false);
+    }
+  }, [rDraft, rHours, draftName, onSlicesChanged]);
 
   // Build a per-row, per-slot matrix from calendar data (supports both sites and hosts)
   type RowSlot = CalendarSiteSlot | CalendarHostSlot;
@@ -326,121 +278,82 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
     if (!calendarData || !calendarData.data.length) return empty;
 
     const slots = calendarData.data;
-    const emptySlot: RowSlot = { name: '', cores_available: 0, cores_capacity: 0, ram_available: 0, ram_capacity: 0, disk_available: 0, disk_capacity: 0, components: {} };
-
+    // Showing a component: list only the hosts/sites that have it at all
+    const isBase = BASE_RESOURCES.some(r => r.key === resource);
+    const hasResource = (r: { slots: RowSlot[] }) => isBase || r.slots.some(sl => amount(sl, resource).total > 0);
     if (showMode === 'hosts') {
       // Group hosts by site prefix
-      const hostSet = new Set<string>();
-      for (const slot of slots) {
-        for (const h of slot.hosts || []) hostSet.add(h.name);
-      }
-      const allHosts = Array.from(hostSet).sort();
-
-      // Build host -> slots map
-      const hostSlotMap = new Map<string, RowSlot[]>();
-      for (const hName of allHosts) {
-        const row: RowSlot[] = [];
-        for (const slot of slots) {
-          const found = (slot.hosts || []).find(h => h.name === hName);
-          row.push(found || { ...emptySlot, name: hName });
-        }
-        hostSlotMap.set(hName, row);
-      }
-
-      // Group by site
       const siteMap = new Map<string, { name: string; slots: RowSlot[] }[]>();
-      for (const hName of allHosts) {
-        const site = siteFromHost(hName);
-        if (!siteMap.has(site)) siteMap.set(site, []);
-        siteMap.get(site)!.push({ name: hName, slots: hostSlotMap.get(hName)! });
+      for (const h of hostRows(calendarData)) {
+        if (!siteMap.has(h.site)) siteMap.set(h.site, []);
+        siteMap.get(h.site)!.push({ name: h.name, slots: h.slots });
       }
-
       const groups: RowGroup[] = Array.from(siteMap.entries())
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([site, rows]) => ({ site, rows, isGroup: true }));
 
       // Apply filters
-      if (hasAnyFilter) {
-        for (const g of groups) {
-          g.rows = g.rows.filter(r => passesFilters(r.slots, ft));
-        }
+      for (const g of groups) {
+        g.rows = g.rows.filter(r => hasResource(r) && (!hasAnyFilter || passesFilters(r.slots, ft)));
       }
       const filtered = groups.filter(g => g.rows.length > 0);
       const totalRows = filtered.reduce((sum, g) => sum + g.rows.length + 1, 0); // +1 for header
       return { groups: filtered, slots, totalRows };
     } else {
-      // Site mode — recompute site totals from host data when available
-      // (the orchestrator site-level aggregates can be inaccurate)
-      const nameSet = new Set<string>();
-      for (const slot of slots) {
-        for (const s of slot.sites || []) nameSet.add(s.name);
-      }
-      const siteNames = Array.from(nameSet).sort();
-
-      // Build a per-site, per-slot lookup from host data for recomputation
-      const hasHosts = slots.some(sl => sl.hosts && sl.hosts.length > 0);
-
-      const rows: { name: string; slots: RowSlot[] }[] = [];
-      for (const name of siteNames) {
-        const row: RowSlot[] = [];
-        for (const slot of slots) {
-          const siteSlot = (slot.sites || []).find(s => s.name === name);
-
-          if (hasHosts) {
-            // Aggregate from hosts belonging to this site
-            const nameUpper = name.toUpperCase();
-            const siteHosts = (slot.hosts || []).filter(h =>
-              siteFromHost(h.name) === nameUpper
-            );
-            if (siteHosts.length > 0) {
-              // Sum host resources for accurate site totals
-              let cores_a = 0, cores_c = 0, ram_a = 0, ram_c = 0, disk_a = 0, disk_c = 0;
-              const compAgg: Record<string, { available: number; capacity: number }> = {};
-              for (const h of siteHosts) {
-                cores_a += h.cores_available;
-                cores_c += h.cores_capacity;
-                ram_a += h.ram_available;
-                ram_c += h.ram_capacity;
-                disk_a += h.disk_available;
-                disk_c += h.disk_capacity;
-                if (h.components) {
-                  for (const [ck, cv] of Object.entries(h.components)) {
-                    if (!compAgg[ck]) compAgg[ck] = { available: 0, capacity: 0 };
-                    compAgg[ck].available += cv.available;
-                    compAgg[ck].capacity += cv.capacity;
-                  }
-                }
-              }
-              row.push({
-                name,
-                cores_available: cores_a, cores_capacity: cores_c,
-                ram_available: ram_a, ram_capacity: ram_c,
-                disk_available: disk_a, disk_capacity: disk_c,
-                components: compAgg,
-              });
-              continue;
-            }
-          }
-          // Fallback to site-level data
-          row.push(siteSlot || { ...emptySlot, name });
-        }
-        rows.push({ name, slots: row });
-      }
-
-      // Apply filters
-      const filtered = hasAnyFilter ? rows.filter(r => passesFilters(r.slots, ft)) : rows;
-
+      // Site mode — site totals are recomputed from host data when available
+      const rows = siteRows(calendarData);
+      const filtered = rows.filter(r => hasResource(r) && (!hasAnyFilter || passesFilters(r.slots, ft)));
       const groups: RowGroup[] = [{ site: '', rows: filtered, isGroup: false }];
       return { groups, slots, totalRows: filtered.length };
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [calendarData, showMode, hasAnyFilter, filterTypes, ft.model, ft.cores, ft.ram, ft.disk]);
+  }, [calendarData, showMode, resource, hasAnyFilter, filterTypes, ft.model, ft.cores, ft.ram, ft.disk]);
 
   const interval = calendarData?.interval || calInterval;
   const numSlots = slots.length;
 
-  // Site names from props for the finder dropdown
-  const propSiteNames = useMemo(() => sites.map(s => s.name).sort(), [sites]);
+  // Component models present in the data (new hardware appears automatically)
+  const models = useMemo(() => componentModels(calendarData), [calendarData]);
+  const modelsByFamily = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const k of models) {
+      const f = componentFamily(k);
+      if (!m.has(f)) m.set(f, []);
+      m.get(f)!.push(k);
+    }
+    return m;
+  }, [models]);
+
+  // Per-host availability for the selected time slot: a VM is placed on one host
+  const hosts = useMemo(() => hostRows(calendarData), [calendarData]);
+  const slotIndex = Math.min(summarySlot, Math.max(0, numSlots - 1));
+  const summary = useMemo(
+    () => summarizeSlot(hosts, slotIndex, models).filter(r => r.total > 0),
+    [hosts, slotIndex, models],
+  );
+  const slotLabel = slots[slotIndex] ? formatSlotLabel(slots[slotIndex].start, interval) : '';
+  const copySummary = useCallback(async () => {
+    try {
+      await navigator.clipboard.writeText(summaryText(summary, slotLabel));
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch { /* clipboard unavailable */ }
+  }, [summary, slotLabel]);
+
+  // Finder results, per host
+  const finderActive = finderOpen && hasRequirement(req);
+  const needSlots = slotsForHours(fHours, interval);
+  const fitNow = useMemo(() => (finderActive ? fittingHosts(hosts, 0, req) : []), [finderActive, hosts, req]);
+  const earliest = useMemo(
+    () => (finderActive ? earliestFit(hosts, req, needSlots) : null),
+    [finderActive, hosts, req, needSlots],
+  );
+  const hostSites = useMemo(() => Array.from(new Set(hosts.map(h => h.site))).sort(), [hosts]);
+  const showFitInGrid = () => {
+    setShowMode('hosts');
+    setResource(req.component || (req.cores ? 'cores' : req.ram ? 'ram' : 'disk'));
+    if (earliest) setSummarySlot(earliest.slotIndex);
+  };
 
   if (calError && !calendarData) {
     return (
@@ -452,182 +365,248 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
 
   return (
     <div className="rc-container">
-      {/* Finder toggle */}
-      <div className="rc-finder-toggle" onClick={() => setFinderOpen(o => !o)}>
+      {/* Find a host for one VM (computed from the calendar's host data) */}
+      <div className="rc-finder-toggle" onClick={() => setFinderOpen(o => !o)} data-testid="rc-finder-toggle">
         <span className={`rc-chevron ${finderOpen ? 'open' : ''}`}>{'\u25B6'}</span>
-        Find Available Resources
+        Find a host for a VM
       </div>
-
-      {/* Finder panel */}
       {finderOpen && (
-        <div className="rc-finder">
+        <div className="rc-finder" data-testid="rc-finder">
           <div className="rc-finder-form">
             <div className="rc-finder-field">
               <label>Cores</label>
-              <input type="number" min={1} value={fCores} onChange={e => setFCores(e.target.value ? Number(e.target.value) : '')} placeholder="Any" />
+              <input type="number" min={1} value={req.cores || ''} placeholder="Any" data-testid="rc-finder-cores"
+                onChange={e => setReq(r => ({ ...r, cores: numberOrZero(e.target.value) }))} />
             </div>
             <div className="rc-finder-field">
               <label>RAM (GB)</label>
-              <input type="number" min={1} value={fRam} onChange={e => setFRam(e.target.value ? Number(e.target.value) : '')} placeholder="Any" />
+              <input type="number" min={1} value={req.ram || ''} placeholder="Any"
+                onChange={e => setReq(r => ({ ...r, ram: numberOrZero(e.target.value) }))} />
             </div>
             <div className="rc-finder-field">
               <label>Disk (GB)</label>
-              <input type="number" min={1} value={fDisk} onChange={e => setFDisk(e.target.value ? Number(e.target.value) : '')} placeholder="Any" />
+              <input type="number" min={1} value={req.disk || ''} placeholder="Any"
+                onChange={e => setReq(r => ({ ...r, disk: numberOrZero(e.target.value) }))} />
             </div>
             <div className="rc-finder-field">
               <label>Component</label>
-              <InAppSelect value={fGpu} onChange={e => setFGpu(e.target.value)}>
-                <option value="None">None</option>
-                {Object.entries(COMPONENT_MODELS).map(([type, models]) => (
-                  <optgroup key={type} label={type}>
-                    {models.map(m => <option key={m} value={m}>{COMPONENT_DISPLAY[m] || m}</option>)}
+              <InAppSelect value={req.component} onChange={e => setReq(r => ({ ...r, component: e.target.value }))} style={{ width: 170 }}>
+                <option value="">None</option>
+                {Array.from(modelsByFamily.entries()).map(([family, keys]) => (
+                  <optgroup key={family} label={familyLabel(family)}>
+                    {keys.length > 1 && <option value={`family:${family}`}>{resourceLabel(`family:${family}`)}</option>}
+                    {keys.map(k => <option key={k} value={k}>{resourceLabel(k)}</option>)}
                   </optgroup>
                 ))}
               </InAppSelect>
             </div>
+            {req.component && (
+              <div className="rc-finder-field">
+                <label>How many</label>
+                <input type="number" min={1} value={req.count}
+                  onChange={e => setReq(r => ({ ...r, count: Math.max(1, numberOrZero(e.target.value) || 1) }))} />
+              </div>
+            )}
             <div className="rc-finder-field">
               <label>Site</label>
-              <InAppSelect value={fSite} onChange={e => setFSite(e.target.value)}>
+              <InAppSelect value={req.site} onChange={e => setReq(r => ({ ...r, site: e.target.value }))}>
                 <option value="">Any</option>
-                {propSiteNames.map(s => <option key={s} value={s}>{s}</option>)}
+                {hostSites.map(s => <option key={s} value={s}>{s}</option>)}
               </InAppSelect>
             </div>
-            <button className="rc-finder-btn" onClick={handleFind} disabled={finderLoading}>
-              {finderLoading ? 'Searching...' : 'Find'}
-            </button>
+            <div className="rc-finder-field">
+              <label>For (hours)</label>
+              <input type="number" min={1} value={fHours} onChange={e => setFHours(Math.max(1, numberOrZero(e.target.value) || 1))} />
+            </div>
+            {hasRequirement(req) && (
+              <button className="rc-finder-btn rc-finder-btn-secondary" onClick={() => setReq(NO_REQUEST)}>Clear</button>
+            )}
           </div>
-
-          {/* Results */}
-          {nextResult && (
-            <div className="rc-finder-results">
-              {nextResult.available_now.length > 0 && (
-                <>
-                  <h4>Available Now</h4>
-                  <div>
-                    {nextResult.available_now.map(a => (
-                      <span key={a.site} className="rc-available-badge" title={`${a.cores_available} cores, ${a.ram_available} GB RAM`}>
-                        {a.site}
-                      </span>
-                    ))}
-                  </div>
-                </>
-              )}
-              {nextResult.available_soon.length > 0 && (
-                <>
-                  <h4>Available Soon</h4>
-                  <div>
-                    {nextResult.available_soon.map(a => (
-                      <span key={a.site}>
-                        <span className="rc-available-badge soon">{a.site}</span>
-                        <span className="rc-soon-detail">
-                          {formatDateTime(a.earliest_time)}
-                          {a.freeing_slices.length > 0 && ` (${a.freeing_slices.map(s => s.name).join(', ')} expiring)`}
-                        </span>
-                      </span>
-                    ))}
-                  </div>
-                </>
-              )}
-              {nextResult.not_available.length > 0 && (
-                <>
-                  <h4>Not Available</h4>
-                  <div>
-                    {nextResult.not_available.map(a => (
-                      <span key={a.site} className="rc-available-badge unavailable" title={a.reason}>
-                        {a.site}
-                      </span>
-                    ))}
-                  </div>
-                </>
-              )}
-
-              {/* Alternatives */}
-              {altResult && altResult.alternatives.length > 0 && (
-                <div className="rc-alternatives">
-                  <h4>Alternatives for {altResult.preferred_site}</h4>
-                  <div>
-                    {altResult.alternatives.map((alt, i) => (
-                      <div key={i} className="rc-alternative-card">
-                        <span className="rc-alt-type">{alt.type.replace(/_/g, ' ')}</span>
-                        <span className="rc-alt-site">{alt.site}</span>
-                        {alt.available_now !== undefined && (
-                          <span className="rc-alt-detail">{alt.available_now ? 'Available now' : 'Unavailable'}</span>
-                        )}
-                        {alt.cores_available !== undefined && (
-                          <span className="rc-alt-detail">{alt.cores_available} cores, {alt.ram_available} GB</span>
-                        )}
-                        {alt.suggestion && <span className="rc-alt-detail">{alt.suggestion}</span>}
-                        {alt.earliest_time && <span className="rc-alt-detail">Available: {formatDateTime(alt.earliest_time)}</span>}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+          {!hasRequirement(req) ? (
+            <div className="rc-summary-note">
+              Enter what one VM needs. The answer is checked per host, because a VM runs on a single host.
+            </div>
+          ) : (
+            <div className="rc-finder-results" data-testid="rc-finder-results">
+              <div className="rc-fit-line" data-testid="rc-fit-now">
+                <span className={`rc-available-badge ${fitNow.length ? '' : 'unavailable'}`}>Now</span>
+                {fitNow.length
+                  ? `Fits on ${fitNow.length} host${fitNow.length === 1 ? '' : 's'}: ${hostListText(fitNow)}`
+                  : 'No host has all of this free now.'}
+              </div>
+              <div className="rc-fit-line" data-testid="rc-fit-earliest">
+                <span className={`rc-available-badge ${earliest ? 'soon' : 'unavailable'}`}>Earliest</span>
+                {earliest
+                  ? `${earliest.slotIndex === 0 ? 'Now' : formatSlotLabel(slots[earliest.slotIndex].start, interval)}, for ${fHours} h, on ${hostListText(earliest.hosts)}`
+                  : `No host has it free for ${fHours} hours in the next ${calDays} days. Try a longer range, a smaller VM or another site.`}
+              </div>
+              <div className="rc-fit-actions">
+                <button className="rc-finder-btn" onClick={showFitInGrid} data-testid="rc-fit-show">Show in grid</button>
+                <span className="rc-summary-note">
+                  Hosts that fit are outlined in the grid. For a slice with several VMs, use
+                  &ldquo;Reserve a future start&rdquo; with your draft: FABRIC checks the whole slice.
+                </span>
+              </div>
             </div>
           )}
         </div>
       )}
 
-      {/* Schedule Submission toggle */}
-      <div className="rc-finder-toggle" onClick={() => setSchedOpen(o => !o)}>
-        <span className={`rc-chevron ${schedOpen ? 'open' : ''}`}>{'\u25B6'}</span>
-        Schedule Submission
+      {/* Reserve a future start for a draft (FABRIC advance reservation) */}
+      <div className="rc-finder-toggle" onClick={() => setReserveOpen(o => !o)} data-testid="rc-reserve-toggle">
+        <span className={`rc-chevron ${reserveOpen ? 'open' : ''}`}>{'\u25B6'}</span>
+        Reserve a future start
       </div>
-
-      {schedOpen && (
-        <div className="rc-finder">
-          <div className="rc-finder-form">
-            <div className="rc-finder-field">
-              <label>Slice</label>
-              <InAppSelect value={schedSlice} onChange={e => setSchedSlice(e.target.value)} style={{ width: 160 }}>
-                <option value="">-- Select slice --</option>
-                {slices.map(s => <option key={s.id || s.name} value={s.name}>{s.name}</option>)}
-              </InAppSelect>
+      {reserveOpen && (
+        <div className="rc-finder" data-testid="rc-reserve">
+          {drafts.length === 0 ? (
+            <div className="rc-summary-note">
+              You have no drafts. Design a slice in the editor first; FABRIC can then reserve it for a later start.
             </div>
-            <div className="rc-finder-field">
-              <label>Scheduled Time</label>
-              <input type="datetime-local" value={schedTime} onChange={e => setSchedTime(e.target.value)} style={{ width: 180 }} />
+          ) : (
+            <div className="rc-finder-form">
+              <div className="rc-finder-field">
+                <label>Draft</label>
+                <InAppSelect value={rDraft} onChange={e => { setRDraft(e.target.value); setRResult(null); }} style={{ width: 180 }} data-testid="rc-reserve-draft">
+                  <option value="">Select a draft</option>
+                  {drafts.map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
+                </InAppSelect>
+              </div>
+              <div className="rc-finder-field">
+                <label>For (hours)</label>
+                <input type="number" min={1} max={720} value={rHours} data-testid="rc-reserve-hours"
+                  onChange={e => { setRHours(Math.max(1, numberOrZero(e.target.value) || 1)); setRResult(null); }} />
+              </div>
+              <div className="rc-finder-field">
+                <label>Search the next</label>
+                <InAppSelect value={rDays} onChange={e => { setRDays(Number(e.target.value)); setRResult(null); }}>
+                  <option value={7}>7 days</option>
+                  <option value={14}>14 days</option>
+                  <option value={30}>30 days</option>
+                </InAppSelect>
+              </div>
+              <button className="rc-finder-btn" onClick={findWindows} disabled={!rDraft || rLoading} data-testid="rc-reserve-find">
+                {rLoading ? 'Searching...' : 'Find times'}
+              </button>
             </div>
-            <div className="rc-finder-field">
-              <label>Duration (hrs)</label>
-              <input type="number" min={1} max={720} value={schedDuration} onChange={e => setSchedDuration(Number(e.target.value) || 24)} />
+          )}
+          {rWindows && (rWindows.length === 0 ? (
+            <div className="rc-summary-note" data-testid="rc-reserve-none">
+              The whole slice does not fit for {rHours} hours in the next {rDays} days. Try a shorter time, a longer search or fewer resources.
             </div>
-            <div className="rc-finder-field" style={{ justifyContent: 'center' }}>
-              <label>Auto-submit</label>
-              <input type="checkbox" checked={schedAutoSubmit} onChange={e => setSchedAutoSubmit(e.target.checked)} style={{ width: 'auto' }} />
+          ) : (
+            <div className="rc-window-list">
+              {rWindows.map(w => {
+                const startsNow = new Date(w.start).getTime() - Date.now() < 5 * 60000;
+                const end = new Date(new Date(w.start).getTime() + rHours * 3600000).toISOString();
+                return (
+                  <div key={w.start} className="rc-window" data-testid="rc-window">
+                    <span className="rc-window-time">
+                      {startsNow ? 'Now' : formatDateTime(w.start)} {'\u2192'} {formatDateTime(end)}
+                    </span>
+                    {startsNow ? (
+                      <span className="rc-summary-note">Fits now: submit it from the toolbar.</span>
+                    ) : (
+                      <button className="rc-finder-btn" onClick={() => reserve(w.start)} disabled={rLoading} data-testid="rc-window-reserve">
+                        Reserve
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-            <button className="rc-finder-btn" onClick={handleSchedule} disabled={schedLoading || !schedSlice || !schedTime}>
-              {schedLoading ? 'Scheduling...' : 'Schedule'}
-            </button>
+          ))}
+          {rMessage && (
+            <div className={`rc-reserve-message ${rMessage.kind}`} data-testid="rc-reserve-message">{rMessage.text}</div>
+          )}
+          <div className="rc-summary-note">
+            FABRIC holds the resources and starts the slice at the chosen time, even if LoomAI is not running.
+            Times are in your time zone.
           </div>
-
-          {/* Reservation list */}
           {reservations.length > 0 && (
             <div className="rc-finder-results" style={{ marginTop: 8 }}>
-              <h4>Reservations</h4>
+              <h4>Scheduled earlier</h4>
+              <div className="rc-summary-note" style={{ marginBottom: 4 }}>
+                These use the previous scheduler, which submits only while your LoomAI server is running.
+                Cancel them and reserve again above.
+              </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 {reservations.map(r => (
                   <div key={r.id} className="rc-alternative-card" style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
                     <span style={{ fontWeight: 600 }}>{r.slice_name}</span>
-                    <span style={{ color: 'var(--fabric-text-muted)', fontSize: 10 }}>
-                      {formatDateTime(r.scheduled_time)}
-                    </span>
+                    <span className="rc-summary-note">{formatDateTime(r.scheduled_time)}</span>
                     <span className={`rc-available-badge ${r.status === 'pending' ? 'soon' : r.status === 'active' ? '' : 'unavailable'}`}>
                       {r.status}
                     </span>
-                    {r.error && <span style={{ color: '#e25241', fontSize: 10 }}>{r.error}</span>}
+                    {r.error && <span style={{ color: 'var(--fabric-danger)', fontSize: 10 }}>{r.error}</span>}
                     {r.status === 'pending' && (
-                      <button
-                        style={{ fontSize: 10, padding: '1px 6px', cursor: 'pointer', border: '1px solid var(--fabric-border)', borderRadius: 3, background: 'transparent', color: 'var(--fabric-text)' }}
-                        onClick={() => handleCancelReservation(r.id)}
-                      >
-                        Cancel
-                      </button>
+                      <button className="rc-finder-btn rc-finder-btn-secondary" onClick={() => handleCancelReservation(r.id)}>Cancel</button>
                     )}
                   </div>
                 ))}
               </div>
             </div>
+          )}
+        </div>
+      )}
+
+      {/* Per-host availability for one time slot */}
+      <div className="rc-finder-toggle" onClick={() => setSummaryOpen(o => !o)} data-testid="rc-summary-toggle">
+        <span className={`rc-chevron ${summaryOpen ? 'open' : ''}`}>{'\u25B6'}</span>
+        Availability per host{slotLabel ? ` \u2014 ${slotLabel}` : ''}
+      </div>
+      {summaryOpen && calendarData && (
+        <div className="rc-summary" data-testid="rc-summary">
+          {summary.length === 0 ? (
+            <div className="rc-summary-note">
+              {hosts.length === 0 ? 'No host data in this calendar.' : 'Nothing has capacity in this period.'}
+            </div>
+          ) : (
+            <>
+              <div className="rc-summary-head">
+                <span className="rc-summary-note">
+                  A VM is placed on one host, so the largest amount one VM can get is the
+                  &ldquo;most on one host&rdquo; column. Click a date in the grid to change the period,
+                  or a row to show that resource in the grid.
+                </span>
+                <button className="rc-finder-btn" onClick={copySummary} data-testid="rc-summary-copy" title="Copy this summary as text, to paste into an email or chat">
+                  {copied ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+              <table className="rc-summary-table">
+                <thead>
+                  <tr>
+                    <th>Resource</th>
+                    <th>Free / total</th>
+                    <th>Most on one host</th>
+                    <th>Hosts with it free</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {summary.map(r => {
+                    const unit = BASE_RESOURCES.find(b => b.key === r.key)?.unit;
+                    const u = unit && unit !== 'cores' ? ` ${unit}` : '';
+                    return (
+                      <tr
+                        key={r.key}
+                        className={`${r.key === resource ? 'rc-summary-active' : ''} ${r.free === 0 ? 'rc-summary-none' : ''}`}
+                        onClick={() => { setResource(r.key); setShowMode('hosts'); }}
+                        title={r.hosts.filter(h => h.free > 0).map(h => `${shortHost(h.host)}: ${h.free}/${h.total}`).join('\n') || 'None free'}
+                        data-testid="rc-summary-row"
+                        data-resource={r.key}
+                      >
+                        <td>
+                          <span className="rc-summary-family">{r.family}</span> {r.label}
+                        </td>
+                        <td>{compactCount(r.free)} / {compactCount(r.total)}{u}</td>
+                        <td>{compactCount(r.maxOnHost)}{u}</td>
+                        <td className="rc-summary-hosts">{freeHostsText(r, unit ? 5 : 8)}</td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </>
           )}
         </div>
       )}
@@ -641,6 +620,18 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
           <button className={`rc-toggle-btn ${showMode === 'sites' ? 'active' : ''}`} onClick={() => setShowMode('sites')}>Sites</button>
           <button className={`rc-toggle-btn ${showMode === 'hosts' ? 'active' : ''}`} onClick={() => setShowMode('hosts')}>Hosts</button>
         </div>
+        <label className="rc-show-label" title="Resource the grid shows: free amount in each cell, colored by how much is in use">
+          Show
+          <InAppSelect value={resource} onChange={e => setResource(e.target.value)} style={{ fontSize: 11, padding: '2px 4px' }} data-testid="rc-resource-select">
+            {BASE_RESOURCES.map(r => <option key={r.key} value={r.key}>{r.label}</option>)}
+            {Array.from(modelsByFamily.entries()).map(([family, keys]) => (
+              <optgroup key={family} label={familyLabel(family)}>
+                {keys.length > 1 && <option value={`family:${family}`}>{resourceLabel(`family:${family}`)}</option>}
+                {keys.map(k => <option key={k} value={k}>{resourceLabel(k)}</option>)}
+              </optgroup>
+            ))}
+          </InAppSelect>
+        </label>
         <InAppSelect
           value={calInterval}
           onChange={e => setCalInterval(e.target.value as 'hour' | 'day' | 'week')}
@@ -673,7 +664,7 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
           </button>
         )}
         {calLoading && <span className="rc-loading">Loading calendar...</span>}
-        {calError && <span className="rc-loading" style={{ color: '#e25241' }}>{calError}</span>}
+        {calError && <span className="rc-loading" style={{ color: 'var(--fabric-danger)' }}>{calError}</span>}
         <span className="rc-loading">{numSlots > 0 ? `${numSlots} ${interval} slots` : ''}</span>
       </div>
 
@@ -704,29 +695,13 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
             <label>Model</label>
             <InAppSelect value={filterModel} onChange={e => setFilterModel(e.target.value)} style={{ width: 160 }}>
               <option value="">Any</option>
-              {filterTypes.size > 0
-                ? Array.from(filterTypes).map(type => (
-                    <optgroup key={type} label={type}>
-                      {(COMPONENT_MODELS[type] || []).map(m => (
-                        <option key={m} value={m}>{COMPONENT_DISPLAY[m] || m}</option>
-                      ))}
-                    </optgroup>
-                  ))
-                : Object.entries(COMPONENT_MODELS).map(([type, models]) => (
-                    <optgroup key={type} label={type}>
-                      {models.map(m => <option key={m} value={m}>{COMPONENT_DISPLAY[m] || m}</option>)}
-                    </optgroup>
-                  ))
-              }
-            </InAppSelect>
-          </div>
-          <div className="rc-finder-field">
-            <label>Color by</label>
-            <InAppSelect value={colorBy} onChange={e => setColorBy(e.target.value)}>
-              <option value="cores">Cores</option>
-              <option value="ram">RAM</option>
-              <option value="disk">Disk</option>
-              {COMPONENT_TYPES.map(t => <option key={t} value={t}>{t}</option>)}
+              {Array.from(modelsByFamily.entries())
+                .filter(([family]) => filterTypes.size === 0 || filterTypes.has(family))
+                .map(([family, keys]) => (
+                  <optgroup key={family} label={familyLabel(family)}>
+                    {keys.map(m => <option key={m} value={m}>{resourceLabel(m)}</option>)}
+                  </optgroup>
+                ))}
             </InAppSelect>
           </div>
           <div className="rc-finder-field">
@@ -746,19 +721,26 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
 
       {/* Legend */}
       <div className="rc-legend">
-        <span className="rc-legend-label">{colorBy === 'cores' ? 'Core' : colorBy === 'ram' ? 'RAM' : colorBy === 'disk' ? 'Disk' : colorBy} utilization:</span>
-        <span className="rc-legend-item"><span className="rc-legend-swatch" style={{ background: 'var(--fabric-success, #008e7a)' }} />&lt;50%</span>
-        <span className="rc-legend-item"><span className="rc-legend-swatch" style={{ background: 'var(--fabric-warning, #ff8542)' }} />50-75%</span>
-        <span className="rc-legend-item"><span className="rc-legend-swatch" style={{ background: '#e07020' }} />75-90%</span>
-        <span className="rc-legend-item"><span className="rc-legend-swatch" style={{ background: 'var(--fabric-danger, #b00020)' }} />&gt;90%</span>
-        <span className="rc-legend-item"><span className="rc-legend-swatch" style={{ background: 'var(--fabric-bg-muted, #333)' }} />No data</span>
+        <span className="rc-legend-label">Numbers: {resourceLabel(resource)} free. Share free:</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-4" />75%+</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-3" />50-75%</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-2" />25-50%</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-1" />&lt;25%</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-full" />None free</span>
+        <span className="rc-legend-item"><span className="rc-legend-swatch rc-heat-none" />Not available here</span>
       </div>
 
       {/* Heatmap grid */}
       {!calendarData && calLoading ? (
         <div className="rc-empty">Loading resource calendar...</div>
       ) : totalRows === 0 && !calLoading ? (
-        <div className="rc-empty">{hasAnyFilter ? `No ${showMode} match the active filters` : 'No site data available'}</div>
+        <div className="rc-empty">
+          {hasAnyFilter
+            ? `No ${showMode} match the active filters`
+            : !BASE_RESOURCES.some(r => r.key === resource)
+              ? `No ${showMode} have ${resourceLabel(resource)}`
+              : 'No site data available'}
+        </div>
       ) : (
         <div className="rc-timeline" style={{ overflowX: 'auto' }}>
           <div
@@ -771,7 +753,13 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
             {/* Header row */}
             <div className="rc-corner" />
             {slots.map((slot, i) => (
-              <div key={i} className="rc-day-label" title={`${slot.start} \u2013 ${slot.end}`}>
+              <div
+                key={i}
+                className={`rc-day-label rc-day-label-clickable ${i === slotIndex ? 'rc-day-selected' : ''}`}
+                title={`${slot.start} \u2013 ${slot.end}\nClick to see per-host availability for this ${interval}`}
+                onClick={() => { setSummarySlot(i); setSummaryOpen(true); }}
+                data-testid="rc-slot-label"
+              >
                 {formatSlotLabel(slot.start, interval)}
               </div>
             ))}
@@ -808,19 +796,6 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
                   {/* Data rows (hidden when collapsed) */}
                   {(!group.isGroup || !isCollapsed) && group.rows.map(({ name, slots: rowSlots }) => {
                     const first = rowSlots[0];
-                    const getUtil = (s: RowSlot) => {
-                      if (colorBy === 'ram') return s.ram_capacity > 0 ? Math.max(0, Math.min(1, 1 - s.ram_available / s.ram_capacity)) : 0;
-                      if (colorBy === 'disk') return s.disk_capacity > 0 ? Math.max(0, Math.min(1, 1 - s.disk_available / s.disk_capacity)) : 0;
-                      if (colorBy !== 'cores') return componentUtil(s, colorBy);
-                      return coreUtil(s);
-                    };
-                    const currentUtil = first ? getUtil(first) : 0;
-                    const hasCap = (s: RowSlot) => {
-                      if (colorBy === 'ram') return s.ram_capacity > 0;
-                      if (colorBy === 'disk') return s.disk_capacity > 0;
-                      if (colorBy !== 'cores') return hasComponentType(s, colorBy);
-                      return s.cores_capacity > 0;
-                    };
 
                     // Component badges for the label
                     const compBadges: string[] = [];
@@ -831,13 +806,8 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
                     }
 
                     const displayName = group.isGroup ? name.split('.')[0] : name;
-                    const utilLabel = colorBy === 'cores'
-                      ? `${first?.cores_available ?? 0}/${first?.cores_capacity ?? 0} cores free`
-                      : colorBy === 'ram'
-                        ? `${first?.ram_available ?? 0}/${first?.ram_capacity ?? 0} GB RAM free`
-                        : colorBy === 'disk'
-                          ? `${first?.disk_available ?? 0}/${first?.disk_capacity ?? 0} GB disk free`
-                          : `${colorBy} utilization: ${Math.round(currentUtil * 100)}%`;
+                    const firstAmount = first ? amount(first, resource) : { free: 0, total: 0 };
+                    const utilLabel = `${resourceLabel(resource)}: ${firstAmount.free}/${firstAmount.total} free now`;
 
                     return (
                       <React.Fragment key={name}>
@@ -854,27 +824,30 @@ export default function ResourceCalendar({ sites, slices = [] }: ResourceCalenda
                           </span>
                           <div className="rc-util-bar">
                             <div
-                              className="rc-util-fill"
-                              style={{ width: `${currentUtil * 100}%`, background: utilColor(currentUtil) }}
+                              className={`rc-util-fill rc-heat-${heatLevel(firstAmount.free, firstAmount.total)}`}
+                              style={{ width: `${firstAmount.total > 0 ? (firstAmount.free / firstAmount.total) * 100 : 0}%` }}
                               title={utilLabel}
                             />
                           </div>
                         </div>
 
                         {rowSlots.map((slotData, si) => {
-                          const u = getUtil(slotData);
-                          const hasData = hasCap(slotData);
-                          const bg = hasData ? utilColor(u) : 'var(--fabric-bg-muted, #333)';
+                          const { free, total } = amount(slotData, resource);
+                          const hasData = total > 0;
+                          const fits = finderActive && group.isGroup
+                            && (!req.site || group.site === req.site.toUpperCase()) && hostFits(slotData, req);
                           const tipText = `${name} \u2014 ${formatSlotLabel(slots[si]?.start || '', interval)}\nCores: ${slotData.cores_available}/${slotData.cores_capacity} free\nRAM: ${slotData.ram_available}/${slotData.ram_capacity} GB free\nDisk: ${slotData.disk_available}/${slotData.disk_capacity} GB free${componentTooltip(slotData)}`;
                           return (
                             <div
                               key={si}
-                              className="rc-day-cell rc-heatmap-cell"
-                              style={{ background: bg, opacity: hasData ? 0.85 : 0.3 }}
+                              className={`rc-day-cell rc-heatmap-cell rc-heat-${heatLevel(free, total)} ${si === slotIndex ? 'rc-cell-selected' : ''} ${fits ? 'rc-cell-fit' : ''}`}
+                              onClick={() => { setSummarySlot(si); setSummaryOpen(true); }}
                               onMouseEnter={e => setTooltip({ x: e.clientX, y: e.clientY, text: tipText })}
                               onMouseMove={e => setTooltip({ x: e.clientX, y: e.clientY, text: tipText })}
                               onMouseLeave={() => setTooltip(null)}
-                            />
+                            >
+                              {hasData && <span className="rc-cell-count">{compactCount(free)}</span>}
+                            </div>
                           );
                         })}
                       </React.Fragment>

@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import sys
+import time
 import traceback
 import uuid
 from collections.abc import Callable
@@ -19,6 +20,10 @@ from fastapi.responses import StreamingResponse
 
 from app.ai_assets import parse_markdown_asset
 from app.http_pool import ai_client
+from app import telemetry as _telemetry
+from app import langfuse_capture as _langfuse
+from app import chat_feedback as _chat_feedback
+from app import onboarding_metrics as _onboarding
 from app.settings_manager import get_fabric_api_key as _get_ai_api_key, get_nrp_api_key as _get_nrp_api_key
 
 logger = logging.getLogger(__name__)
@@ -1437,6 +1442,12 @@ def _build_empty_visible_final_retry_prompt(
     )
 
 
+_EMPTY_ANSWER_NOTICE = (
+    "The model returned an empty answer, so nothing was done. "
+    "Please try again, rephrase the request, or pick a different model."
+)
+
+
 def _synthesize_empty_visible_answer(tool_outputs: list[tuple[str, str]]) -> str:
     """Create a minimal fallback answer when an LLM stays visibly silent."""
     evidence_lines = _verification_evidence_lines(tool_outputs)
@@ -1935,7 +1946,7 @@ TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "save_as_template",
-            "description": "Save a slice as a reusable template.",
+            "description": "Save a slice as a reusable weave artifact in My Artifacts. Also writes a Jupyter notebook that re-creates the slice with FABlib. Use this when the user asks to save a slice, make a weave from it, or create a notebook/script that re-creates it.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -3149,6 +3160,22 @@ def _provider_error_payload(status_code: int, error_text: str, retry_count: int 
     }
 
 
+def _llm_finish_and_tool_names(data: dict[str, Any]) -> tuple[str | None, list[str]]:
+    """Finish reason and requested tool names from a chat-completions or Responses API body (no text)."""
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        msg = choices[0].get("message") or {}
+        names = [str((tc.get("function") or {}).get("name") or "") for tc in (msg.get("tool_calls") or [])
+                 if isinstance(tc, dict)]
+        return choices[0].get("finish_reason"), [n for n in names if n]
+    output = data.get("output")
+    if isinstance(output, list):
+        names = [str(item.get("name") or "") for item in output
+                 if isinstance(item, dict) and item.get("type") == "function_call"]
+        return data.get("status"), [n for n in names if n]
+    return None, []
+
+
 async def _post_llm_json_with_retries(
     endpoint: str,
     headers: dict[str, str],
@@ -3156,23 +3183,52 @@ async def _post_llm_json_with_retries(
     *,
     timeout: float = 300.0,
     max_retries: int = 2,
+    purpose: str = "chat",
 ) -> tuple[httpx.Response, int]:
-    """POST to an LLM endpoint, retrying transient 5xx responses."""
+    """POST to an LLM endpoint, retrying transient 5xx responses.
+
+    ``purpose`` labels the call in conversation capture (app.langfuse_capture):
+    chat, model-fallback, nrp-fallback or answer-retry.
+    """
     retry_count = 0
-    while True:
-        resp = await ai_client.post(endpoint, headers=headers, json=body, timeout=timeout)
-        if not _is_transient_provider_status(resp.status_code) or retry_count >= max_retries:
-            return resp, retry_count
-        retry_count += 1
-        delay = min(0.05 * (2 ** (retry_count - 1)), 0.5)
-        logger.info(
-            "LLM provider returned transient status %s; retrying attempt %s/%s after %.2fs",
-            resp.status_code,
-            retry_count,
-            max_retries,
-            delay,
-        )
-        await asyncio.sleep(delay)
+    _model = body.get("model") if isinstance(body, dict) else None
+    _start_ns = time.time_ns()
+    with _telemetry.llm_span(model=_model, endpoint=endpoint) as _span:
+        while True:
+            try:
+                resp = await ai_client.post(endpoint, headers=headers, json=body, timeout=timeout)
+            except Exception:
+                _langfuse.record_llm_call(model=_model, purpose=purpose, start_ns=_start_ns, end_ns=time.time_ns(),
+                                          status_code=None, retries=retry_count)
+                raise
+            if not _is_transient_provider_status(resp.status_code) or retry_count >= max_retries:
+                _usage = None
+                _resp_model = None
+                _finish, _tool_names = None, []
+                try:
+                    if resp.status_code == 200 and "json" in (resp.headers.get("content-type") or ""):
+                        _data = resp.json()
+                        if isinstance(_data, dict):
+                            _usage = _data.get("usage")
+                            _resp_model = _data.get("model")
+                            _finish, _tool_names = _llm_finish_and_tool_names(_data)
+                except Exception:
+                    pass
+                _telemetry.record_llm_response(_span, resp.status_code, _usage, retry_count, _resp_model)
+                _langfuse.record_llm_call(model=_resp_model or _model, purpose=purpose, start_ns=_start_ns,
+                                          end_ns=time.time_ns(), status_code=resp.status_code, retries=retry_count,
+                                          usage=_usage, finish_reason=_finish, tool_calls=_tool_names)
+                return resp, retry_count
+            retry_count += 1
+            delay = min(0.05 * (2 ** (retry_count - 1)), 0.5)
+            logger.info(
+                "LLM provider returned transient status %s; retrying attempt %s/%s after %.2fs",
+                resp.status_code,
+                retry_count,
+                max_retries,
+                delay,
+            )
+            await asyncio.sleep(delay)
 
 
 def _is_token_expired_error(status_code: int | None, text: str) -> bool:
@@ -4936,7 +4992,10 @@ async def execute_tool(name: str, arguments: dict, request: Request | None = Non
     """
     from app.request_actor import agent_actor
     with agent_actor():
-        return await _execute_tool(name, arguments, request)
+        with _telemetry.tool_span(name) as _span:
+            result = await _execute_tool(name, arguments, request)
+            _telemetry.record_tool_result(_span, result if isinstance(result, str) else None)
+            return result
 
 
 async def _execute_tool(name: str, arguments: dict, request: Request | None = None) -> str:
@@ -4944,12 +5003,19 @@ async def _execute_tool(name: str, arguments: dict, request: Request | None = No
         if name == "list_slices":
             from app.routes.slices import list_slices
             result = await list_slices(max_age=0)
-            # Trim to essential fields
-            return json.dumps([{
-                "name": s.get("name"), "state": s.get("state"),
-                "nodes": len(s.get("nodes", [])),
-                "lease_end": s.get("lease_end"),
-            } for s in result], default=str)
+            # Trim to essential fields. Teammates' slices (project slices
+            # setting) carry their UUID and owner: they are read-only, and
+            # get_slice must be given the UUID because names can collide.
+            def _row(s: dict) -> dict:
+                row = {
+                    "name": s.get("name"), "state": s.get("state"),
+                    "nodes": len(s.get("nodes", [])),
+                    "lease_end": s.get("lease_end"),
+                }
+                if s.get("read_only"):
+                    row.update(id=s.get("id"), owner=s.get("owner_email"), read_only=True)
+                return row
+            return json.dumps([_row(s) for s in result], default=str)
 
         elif name == "get_slice":
             from app.routes.slices import get_slice
@@ -5281,13 +5347,30 @@ async def _execute_tool(name: str, arguments: dict, request: Request | None = No
 
         elif name == "save_as_template":
             from app.routes.templates import save_template, SaveTemplateRequest
+            # The request model's field is ``name``; passing ``template_name``
+            # failed validation on every call.
             req = SaveTemplateRequest(
                 slice_name=arguments["slice_name"],
-                template_name=arguments["template_name"],
+                name=arguments["template_name"],
                 description=arguments.get("description", ""),
             )
             result = await asyncio.to_thread(_run_sync, save_template, req)
-            return json.dumps({"status": "saved", "template_name": arguments["template_name"]}, default=str)
+            saved = result if isinstance(result, dict) else {}
+            dir_name = saved.get("dir_name") or arguments["template_name"]
+            notebook = saved.get("notebook") or ""
+            payload = {
+                "status": "saved",
+                "template_name": arguments["template_name"],
+                "path": f"my_artifacts/{dir_name}",
+                "where_to_find_it": "Artifacts view (My Artifacts) and the Artifacts side panel",
+            }
+            if notebook:
+                payload["notebook"] = f"my_artifacts/{dir_name}/{notebook}"
+                payload["notebook_note"] = (
+                    "The notebook re-creates this slice with FABlib; open it from the "
+                    "artifact's JupyterLab button."
+                )
+            return json.dumps(payload, default=str)
 
         elif name == "remove_node":
             from app.routes.slices import remove_node
@@ -6408,6 +6491,8 @@ async def chat_stream(request: Request):
                 provider="fabric",
             )
 
+    _telemetry.set_route(original_model_key, server_url)
+
     # Determine whether this model uses the Responses API or Chat Completions.
     # Capability profiles can override this below when the P6 flag is enabled.
     model_api_type = _get_model_type(original_model_key)
@@ -6580,6 +6665,21 @@ async def chat_stream(request: Request):
 
     intent_tool, intent_args, intent_confidence = detect_intent(user_message)
     template = detect_multi_step(user_message)
+    # Langfuse turn recorder: None unless Langfuse is configured; message and
+    # answer text only with the user's opt-in (see app.langfuse_capture).
+    _lf_turn = _langfuse.start_turn(
+        conversation_id=conversation_id, model=original_model_key,
+        tier=str(profile.get("tier", "")), agent=agent_id or "", user_message=user_message,
+    )
+    if _lf_turn is not None:
+        _lf_turn.set_intent(intent_tool or "")
+    # Turn metadata for a later give-up tag (Stop / error), keyed by the
+    # browser's request id; the browser never sees the intent or trace id.
+    _chat_feedback.remember_turn(
+        request_id, model=original_model_key, agent=agent_id or "", intent=intent_tool or "",
+        trace_id=_lf_turn.trace_id if _lf_turn is not None else None, conversation_id=conversation_id,
+    )
+    _onboarding.record("first_assistant_turn")
 
     if (
         resource_query_generation_defaults_enabled
@@ -6877,6 +6977,8 @@ async def chat_stream(request: Request):
                     min_score=0.30,
                     weave_bias=_is_weave_request,
                 )
+                if _lf_turn is not None:
+                    _lf_turn.set_rag_hits(hits)
                 if hits:
                     # Size budget scales with tier: compact models get less, large models more
                     max_rag_chars = {
@@ -7532,6 +7634,7 @@ async def chat_stream(request: Request):
                                     {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                                     {**llm_body, "stream": False},
                                     timeout=300.0,
+                                    purpose="model-fallback",
                                 )
                                 provider_retry_count += _retries
                             else:
@@ -7558,6 +7661,7 @@ async def chat_stream(request: Request):
                                     {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
                                     {**llm_body, "stream": False},
                                     timeout=300.0,
+                                    purpose="model-fallback",
                                 )
                                 provider_retry_count += _retries
 
@@ -7566,6 +7670,7 @@ async def chat_stream(request: Request):
                         nrp_key = _get_nrp_api_key()
                         if nrp_key:
                             logger.info("Primary AI server returned %s, falling back to NRP", resp.status_code)
+                            _telemetry.mark_fallback(f"nrp:{model}", _nrp_server_url())
                             yield f"data: {json.dumps({'content': '[Falling back to NRP server...] '})}\n\n"
                             # NRP fallback always uses chat/completions
                             # NRP models support temperature, so reset the flag
@@ -7592,6 +7697,7 @@ async def chat_stream(request: Request):
                                 {"Authorization": f"Bearer {nrp_key}", "Content-Type": "application/json"},
                                 {**llm_body, "stream": False},
                                 timeout=300.0,
+                                purpose="nrp-fallback",
                             )
                             provider_retry_count += _retries
                             # Switch to chat API type for NRP
@@ -7738,6 +7844,14 @@ async def chat_stream(request: Request):
                         empty_visible_synthesized_answer = True
                         msg["content"] = synthesized
                         visible_text = synthesized
+
+                if not tool_calls and not visible_text and _tool_call_count == 0:
+                    # The model answered with nothing and ran no tool. Ending
+                    # the stream here left the user looking at a blank bubble
+                    # with no hint that the request had finished.
+                    logger.warning("Chat: model %s returned an empty answer with no tool calls", model)
+                    msg["content"] = _EMPTY_ANSWER_NOTICE
+                    visible_text = _EMPTY_ANSWER_NOTICE
 
                 if tool_calls and finish in ("tool_calls", "length", "stop"):
                     # Append assistant message with tool calls to conversation.
@@ -8060,6 +8174,7 @@ async def chat_stream(request: Request):
                         "Retrying authorized draft-only answer to force submit/wait for %s",
                         ", ".join(draft_submission_candidates),
                     )
+                    _langfuse.note_retry("draft-submit", ["draft-only answer"])
                     continue
                 validation_scope = _current_fabric_query_validation_scope()
                 validation_reasons = (
@@ -8073,6 +8188,7 @@ async def chat_stream(request: Request):
                 )
                 if validation_reasons:
                     logger.info("Retrying incomplete FABRIC query answer: %s", "; ".join(validation_reasons))
+                    _langfuse.note_retry("answer", validation_reasons)
                     final_answer_retry_count = 1
                     expected_terms = _retry_expected_terms(executed_tool_outputs, user_message)
                     final_answer_best_effort = bool(
@@ -8136,6 +8252,7 @@ async def chat_stream(request: Request):
                         },
                         {**retry_body, "stream": False},
                         timeout=300.0,
+                        purpose="answer-retry",
                     )
                     provider_retry_count += _retries
                     if retry_resp.status_code == 200:
@@ -8447,37 +8564,39 @@ async def chat_stream(request: Request):
                         disabled=reasoning_controls_disabled,
                     )
                     _sum_endpoint = f"{server_url}/v1/chat/completions"
-                async with ai_client.stream(
-                    "POST",
-                    _sum_endpoint,
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                    json=summary_body,
-                ) as summary_resp:
-                    if summary_resp.status_code == 200:
-                        async for line in summary_resp.aiter_lines():
-                            if not line.startswith("data: "):
-                                continue
-                            data = line[6:]
-                            if data == "[DONE]":
-                                break
-                            try:
-                                chunk = json.loads(data)
-                                if model_api_type == "responses":
-                                    if chunk.get("type") == "response.output_text.delta":
-                                        content = chunk.get("delta", "")
+                with _telemetry.llm_span(model=summary_body.get("model"), endpoint=_sum_endpoint, streaming=True, purpose="summarize") as _sum_span:
+                    async with ai_client.stream(
+                        "POST",
+                        _sum_endpoint,
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json=summary_body,
+                    ) as summary_resp:
+                        _telemetry.record_llm_response(_sum_span, summary_resp.status_code)
+                        if summary_resp.status_code == 200:
+                            async for line in summary_resp.aiter_lines():
+                                if not line.startswith("data: "):
+                                    continue
+                                data = line[6:]
+                                if data == "[DONE]":
+                                    break
+                                try:
+                                    chunk = json.loads(data)
+                                    if model_api_type == "responses":
+                                        if chunk.get("type") == "response.output_text.delta":
+                                            content = chunk.get("delta", "")
+                                            if content:
+                                                summary_parts.append(content)
+                                                yield f"data: {json.dumps({'content': content})}\n\n"
+                                        elif chunk.get("type") in ("response.completed", "response.done"):
+                                            break
+                                    else:
+                                        delta = (chunk.get("choices") or [{}])[0].get("delta", {})
+                                        content = delta.get("content")
                                         if content:
                                             summary_parts.append(content)
                                             yield f"data: {json.dumps({'content': content})}\n\n"
-                                    elif chunk.get("type") in ("response.completed", "response.done"):
-                                        break
-                                else:
-                                    delta = (chunk.get("choices") or [{}])[0].get("delta", {})
-                                    content = delta.get("content")
-                                    if content:
-                                        summary_parts.append(content)
-                                        yield f"data: {json.dumps({'content': content})}\n\n"
-                            except json.JSONDecodeError:
-                                continue
+                                except json.JSONDecodeError:
+                                    continue
             except Exception:
                 pass
 
@@ -8499,14 +8618,132 @@ async def chat_stream(request: Request):
             logger.warning("Chat stream: provider connection dropped mid-read: %s", e)
             yield f"data: {json.dumps({'error': 'The model connection dropped before the answer finished. Please retry.', 'error_type': 'transient', 'retryable': True})}\n\n"
             yield "data: [DONE]\n\n"
+        except httpx.TimeoutException as e:
+            # str() of an httpx timeout is usually empty, and an empty error
+            # is dropped by the client: the user saw nothing at all.
+            logger.warning("Chat stream: model request timed out (%s)", type(e).__name__)
+            yield f"data: {json.dumps({'error': 'The model took too long to respond and the request timed out. Nothing was changed. Please retry, or pick a different model.', 'error_type': 'transient', 'retryable': True})}\n\n"
+            yield "data: [DONE]\n\n"
         except Exception as e:
             logger.exception("Chat stream error")
-            yield f"data: {json.dumps({'error': str(e)})}\n\n"
+            detail = str(e).strip() or type(e).__name__
+            yield f"data: {json.dumps({'error': f'The assistant hit an error: {detail}'})}\n\n"
+            yield "data: [DONE]\n\n"
         finally:
             if request_id:
                 _cancelled_requests.discard(request_id)
 
-    return StreamingResponse(generate(), media_type="text/event-stream")
+    try:
+        from app.tracking_headers import get_tracking_headers
+        _turn_user = get_tracking_headers().get("X-LoomAI-User")
+    except Exception:
+        _turn_user = None
+    return StreamingResponse(
+        _telemetry.traced_turn(
+            generate() if _lf_turn is None else _langfuse.capture_stream(generate(), _lf_turn),
+            conversation_id=conversation_id,
+            model_key=original_model_key,
+            server_url=server_url,
+            user_id=_turn_user,
+        ),
+        media_type="text/event-stream",
+    )
+
+
+@router.post("/api/ai/chat/feedback")
+async def chat_feedback(request: Request):
+    """Thumbs up (1) / down (-1) / cleared (0) on one assistant reply.
+
+    Stored locally by ``message_id`` (upsert: a changed or cleared vote replaces
+    the previous one), counted in OpenTelemetry (rating, model, agent; never
+    the comment), and forwarded to Langfuse when configured and the reply has
+    a trace id (comment only with the capture opt-in). ``comment`` omitted
+    keeps a stored comment; ``""`` clears it.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object expected")
+    try:
+        value = int(body.get("value"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="value must be 1, -1 or 0")
+    if value not in _chat_feedback.RATINGS:
+        raise HTTPException(status_code=400, detail="value must be 1, -1 or 0")
+    trace_id = str(body.get("trace_id") or "")
+    comment = body.get("comment")
+    if comment is not None and not isinstance(comment, str):
+        raise HTTPException(status_code=400, detail="comment must be a string")
+    if isinstance(comment, str) and len(comment) > _chat_feedback.COMMENT_MAX:
+        raise HTTPException(status_code=400, detail=f"comment is limited to {_chat_feedback.COMMENT_MAX} characters")
+    message_id = str(body.get("message_id") or "")
+    if not message_id:
+        # Older clients rated by trace id only; key the local record by it.
+        message_id = trace_id
+    if not _chat_feedback.is_message_id(message_id):
+        raise HTTPException(status_code=400, detail="message_id is required")
+    try:
+        rec, previous = _chat_feedback.rate(
+            message_id, value, comment=comment, model=str(body.get("model") or ""),
+            agent=str(body.get("agent") or ""), conversation_id=str(body.get("conversation_id") or ""),
+            trace_id=trace_id or None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if value != previous:   # a comment-only update is not another vote
+        try:
+            _telemetry.record_reply_rating(value, model=rec.get("model") or "unknown", agent=rec.get("agent") or "default")
+        except Exception:
+            logger.debug("reply rating telemetry failed", exc_info=True)
+    recorded = False
+    lf_trace = rec.get("trace_id") or ""
+    if lf_trace:
+        try:
+            recorded = await _langfuse.record_feedback(lf_trace, value, rec.get("comment"))
+        except Exception:
+            logger.debug("reply rating to Langfuse failed", exc_info=True)
+    return {"stored": True, "recorded": recorded, "rating": value, "previous": previous,
+            "has_comment": bool(rec.get("comment"))}
+
+
+@router.post("/api/ai/chat/giveup")
+async def chat_giveup(request: Request):
+    """Why the user stopped a reply, or what went wrong with a failed one.
+
+    One of wrong_direction / too_slow / error / other. Stored locally with the
+    turn's model and detected intent (looked up by ``request_id``), counted in
+    OpenTelemetry, and sent to Langfuse as metadata when the turn has a trace.
+    """
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="JSON object expected")
+    tag = str(body.get("tag") or "")
+    reason = str(body.get("reason") or "")
+    try:
+        rec = _chat_feedback.record_giveup(
+            tag, reason, request_id=str(body.get("request_id") or "") or None,
+            model=str(body.get("model") or ""), agent=str(body.get("agent") or ""),
+            conversation_id=str(body.get("conversation_id") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    try:
+        _telemetry.record_giveup(tag=rec["tag"], reason=rec["reason"], model=rec["model"], intent=rec["intent"])
+    except Exception:
+        logger.debug("give-up telemetry failed", exc_info=True)
+    recorded = False
+    if rec.get("trace_id"):
+        try:
+            recorded = await _langfuse.record_giveup(rec["trace_id"], rec["tag"], reason=rec["reason"],
+                                                     intent=rec["intent"], model=rec["model"])
+        except Exception:
+            logger.debug("give-up to Langfuse failed", exc_info=True)
+    return {"stored": True, "recorded": recorded}
+
+
+@router.get("/api/ai/chat/capture-status")
+async def chat_capture_status():
+    """What the chat panel needs to show feedback buttons and the capture notice."""
+    return {"configured": _langfuse.is_configured(), "capture_conversations": _langfuse.capture_conversations_enabled()}
 
 
 @router.post("/api/ai/chat/stop")

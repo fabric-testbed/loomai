@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { mockAllApis } from '../fixtures/api-mocks';
-import { acceptAppDialog, completeAppPrompt } from '../helpers/gui-helpers';
+import { acceptAppDialog, completeAppPrompt, openTitleView } from '../helpers/gui-helpers';
 import { makeChameleonLease, scenarioNoSlices } from '../fixtures/test-data';
 
 test.describe('Chameleon mocked slice workflow', () => {
@@ -18,8 +18,7 @@ test.describe('Chameleon mocked slice workflow', () => {
     const getDraft = () => (scenario.chameleonSlices as any[]).find(slice => slice.name === sliceName);
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Chameleon$/ }).click();
+    await openTitleView(page, /^Chameleon Cloud$/);
     await expect(page.getByTestId('chameleon-bar')).toBeVisible({ timeout: 10_000 });
 
     await page.getByTestId('chameleon-bar-new-draft').click();

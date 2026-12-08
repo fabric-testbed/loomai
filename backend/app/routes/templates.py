@@ -508,6 +508,100 @@ def list_templates() -> list[dict[str, Any]]:
     return results
 
 
+def _notebook_filename(weave_name: str) -> str:
+    """File name of the notebook generated next to a saved weave."""
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "_", weave_name).strip("_") or "slice"
+    return f"{stem}.ipynb"
+
+
+def _generate_notebook(weave_name: str, default_slice_name: str, source_slice: str = "") -> dict[str, Any]:
+    """A Jupyter notebook that re-creates the saved slice with FABlib.
+
+    It loads the same ``slice_topology.graphml`` the weave uses, so the two
+    cannot drift apart, and is meant to be extended: the cells after submit
+    are a starting point for the experiment itself.
+    """
+    def md(text: str) -> dict[str, Any]:
+        return {"cell_type": "markdown", "metadata": {}, "source": text.strip("\n").splitlines(keepends=True)}
+
+    def code(text: str) -> dict[str, Any]:
+        return {
+            "cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [],
+            "source": text.strip("\n").splitlines(keepends=True),
+        }
+
+    origin = f" from the slice `{source_slice}`" if source_slice else ""
+    cells = [
+        md(f"""
+# {weave_name}
+
+This notebook re-creates a FABRIC slice saved in LoomAI{origin}.
+The topology (nodes, components, networks, sites, images) is in
+`slice_topology.graphml`, next to this notebook.
+
+Run the cells in order. Add your own experiment steps after the slice is ready.
+"""),
+        md("## 1. Set up FABlib"),
+        code("""
+from fabrictestbed_extensions.fablib.fablib import FablibManager as fablib_manager
+
+fablib = fablib_manager()
+fablib.show_config();
+"""),
+        md("## 2. Name the new slice\n\nSlice names should be unique in your project; change it to create another copy."),
+        code(f"""
+import os
+
+slice_name = {default_slice_name!r}
+topology_file = os.path.join(os.getcwd(), "slice_topology.graphml")
+assert os.path.isfile(topology_file), f"Missing {{topology_file}}: keep it next to this notebook."
+"""),
+        md("""
+## 3. Create the slice
+
+Loads the saved topology and submits it. This blocks until the slice is
+ready, which can take several minutes for a large topology.
+"""),
+        code("""
+slice = fablib.new_slice(name=slice_name)
+slice.load(topology_file)
+slice.submit();
+"""),
+        md("## 4. Look at what was created"),
+        code("""
+slice = fablib.get_slice(name=slice_name)
+slice.list_nodes();
+slice.list_networks();
+"""),
+        md("## 5. Run something on every node\n\nReplace this with your experiment."),
+        code("""
+for node in slice.get_nodes():
+    stdout, stderr = node.execute("hostname && ip -br addr")
+"""),
+        md("## 6. Extend the lease (optional)\n\nSlices expire; renew before the lease ends if you need more time."),
+        code("""
+from datetime import datetime, timedelta, timezone
+
+# end = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S %z")
+# slice.renew(end)
+"""),
+        md("## 7. Delete the slice\n\nFree the resources when you are done. Uncomment to run."),
+        code("""
+# slice = fablib.get_slice(name=slice_name)
+# slice.delete()
+"""),
+    ]
+    return {
+        "cells": cells,
+        "metadata": {
+            "kernelspec": {"display_name": "Python 3 (ipykernel)", "language": "python", "name": "python3"},
+            "language_info": {"name": "python"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+
+
 @router.post("")
 def save_template(req: SaveTemplateRequest) -> dict[str, Any]:
     """Save current slice as a reusable template."""
@@ -542,6 +636,7 @@ def save_template(req: SaveTemplateRequest) -> dict[str, Any]:
         )
 
     # Override the name in the model to use the template name
+    source_slice_name = str(model.get("name") or "")
     model["name"] = req.name
 
     os.makedirs(tmpl_dir, exist_ok=True)
@@ -550,15 +645,29 @@ def save_template(req: SaveTemplateRequest) -> dict[str, Any]:
 
     # Export FABlib-native .graphml topology (soft failure — weave still
     # works via slice.json if graphml export fails)
+    has_topology = False
     try:
         slice_obj = _get_slice_obj(req.slice_name)
         graphml_path = os.path.join(tmpl_dir, "slice_topology.graphml")
         slice_obj.save(graphml_path)
+        has_topology = os.path.isfile(graphml_path)
     except Exception as e:
         logger.warning("Could not export .graphml for weave '%s': %s", req.name, e)
 
     # Generate FABlib-native experiment script and orchestrator
     default_slug = _sanitize_name(req.name).lower().replace("_", "-")
+
+    # A notebook that re-creates the slice from the same topology file, for
+    # users who want to keep working in JupyterLab. It needs the .graphml.
+    notebook_name = ""
+    if has_topology:
+        try:
+            notebook_name = _notebook_filename(req.name)
+            with open(os.path.join(tmpl_dir, notebook_name), "w") as f:
+                json.dump(_generate_notebook(req.name, default_slug, source_slice_name), f, indent=1)
+        except Exception as e:
+            notebook_name = ""
+            logger.warning("Could not write notebook for weave '%s': %s", req.name, e)
     with open(os.path.join(tmpl_dir, "experiment.py"), "w") as f:
         f.write(_generate_experiment_py(req.name))
     weave_sh_path = os.path.join(tmpl_dir, "weave.sh")
@@ -596,7 +705,8 @@ def save_template(req: SaveTemplateRequest) -> dict[str, Any]:
     with open(os.path.join(tmpl_dir, "weave.json"), "w") as f:
         json.dump(weave_data, f, indent=2)
 
-    return weave_data
+    # Where it went, for the caller's "open it" follow-up (not weave metadata).
+    return {**weave_data, "dir_name": safe_name, "notebook": notebook_name}
 
 
 class CreateArtifactRequest(BaseModel):
@@ -737,7 +847,22 @@ def get_background_run(run_id: str):
                 run_id=run_id,
             ),
         )
-    return meta
+    return _with_failure_explanation(run_id, meta)
+
+
+_FAILED_RUN_STATES = frozenset({"error", "interrupted"})
+
+
+def _with_failure_explanation(run_id: str, payload: dict) -> dict:
+    """Add a plain-language ``explanation`` when the run ended in failure."""
+    if payload.get("status") not in _FAILED_RUN_STATES:
+        return payload
+    from app.failure_explainer import explain_log_tail
+    from app.run_manager import get_run_log_tail
+    try:
+        return {**payload, "explanation": explain_log_tail(get_run_log_tail(run_id), "weave_run")}
+    except Exception:  # an explanation must never break run polling
+        return payload
 
 
 @router.get("/runs/{run_id}/output")
@@ -760,11 +885,11 @@ def get_background_run_output(run_id: str, offset: int = 0):
             ),
         )
     output, new_offset = get_run_output(run_id, offset)
-    return {
+    return _with_failure_explanation(run_id, {
         "output": output,
         "offset": new_offset,
         "status": meta.get("status", "unknown"),
-    }
+    })
 
 
 @router.post("/runs/{run_id}/stop")

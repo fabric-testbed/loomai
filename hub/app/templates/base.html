@@ -191,6 +191,7 @@
     {% block extra_head %}{% endblock %}
 </head>
 <body>
+    {% block page %}
     <header class="hub-header">
         <h1>LoomAI Hub</h1>
         <nav class="hub-nav">
@@ -201,6 +202,7 @@
     <main class="hub-content">
         {% block content %}{% endblock %}
     </main>
+    {% endblock %}
     {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from typing import Any
@@ -156,6 +157,63 @@ async def check_fabric_role(sub: str) -> tuple[bool, list[str], dict[str, Any], 
     logger.info("Extracted %d projects from roles for sub=%s", len(projects), sub)
 
     return authorized, role_names, user_info, projects
+
+
+async def _project_is_active(client: httpx.AsyncClient, project_uuid: str) -> bool | None:
+    """Ask the Core API whether a project is active.
+
+    Returns True/False, or None when it could not be determined (the caller
+    must then not treat the project as inactive).
+    """
+    url = f"{settings.FABRIC_CORE_API_HOST}/core-api-metrics/projects-details/{project_uuid}"
+    headers = _tracked_headers({
+        "Authorization": f"Bearer {settings.FABRIC_CORE_API_BEARER_TOKEN}",
+        "Accept": "application/json",
+    })
+    try:
+        resp = await client.get(url, headers=headers)
+        if resp.status_code != 200:
+            logger.warning("Project status lookup for %s returned %s", project_uuid, resp.status_code)
+            return None
+        results = resp.json().get("results")
+        active = results[0].get("active") if isinstance(results, list) and results else None
+    except (httpx.HTTPError, ValueError, AttributeError) as e:
+        logger.warning("Project status lookup for %s failed: %s", project_uuid, e)
+        return None
+    return active if isinstance(active, bool) else None
+
+
+async def split_inactive_projects(
+    projects: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Separate the projects the Core API reports as inactive (expired/retired).
+
+    A role for a project outlives the project: the Credential Manager refuses
+    to issue a token for an inactive project, so selecting one leaves the
+    user's pod without FABRIC credentials.
+
+    Returns ``(usable, inactive)``. Usable projects confirmed active carry
+    ``"active": True``; one whose status could not be determined is kept as
+    usable without that key — a failed lookup must not hide a usable project
+    or block login. Inactive projects carry ``"active": False`` so the pod can
+    recognise a saved project that must be replaced, whatever happened to the
+    other lookups.
+    """
+    if not projects:
+        return [], []
+    async with httpx.AsyncClient(timeout=10) as client:
+        statuses = await asyncio.gather(
+            *(_project_is_active(client, p["uuid"]) for p in projects)
+        )
+    usable: list[dict[str, Any]] = []
+    inactive: list[dict[str, Any]] = []
+    for project, active in zip(projects, statuses):
+        if active is False:
+            logger.info("Excluding inactive project %s (%s)", project.get("name"), project["uuid"])
+            inactive.append({**project, "active": False})
+        else:
+            usable.append({**project, "active": True} if active else dict(project))
+    return usable, inactive
 
 
 async def get_fabric_username(sub: str) -> str:

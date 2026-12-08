@@ -4,11 +4,14 @@ import type { SliceSummary, SliceData, SliceNode, SliceNetwork, RecipeSummary } 
 import type { ContextMenuAction } from './CytoscapeGraph';
 import * as api from '../api/client';
 import Tooltip from './Tooltip';
+import FailureExplanationCard from './FailureExplanationCard';
+import { pickRootError } from '../utils/assistantHandoff';
 import { getFacilityPortSlivers } from '../utils/fabricSlivers';
 import { confirmDialog } from './AppDialogProvider';
 import '../styles/sliver-view.css';
 import '../styles/context-menu.css';
 
+import { isExtNetworkType } from '../utils/extNetwork';
 interface AllSliversViewProps {
   slices: SliceSummary[];
   dark: boolean;
@@ -29,6 +32,24 @@ interface AllSliversViewProps {
 }
 
 const TERMINAL_STATES = new Set(['Dead', 'Closing', 'StableError']);
+
+/**
+ * Row key for a slice: its id (FABRIC UUID or draft-*). Names can collide,
+ * e.g. another project member's slice named like one of the user's own.
+ * Every slice route resolves ids, so caching, selection, delete, archive and
+ * fetches all use it.
+ */
+function rowKey(s: { id?: string; name: string }): string {
+  return s.id || s.name;
+}
+
+/**
+ * Slice argument for SSH (terminal) and build-log actions, which resolve by
+ * name for the user's own slices; a project member's slice only by UUID.
+ */
+function sshTarget(s: { id?: string; name: string; read_only?: boolean }): string {
+  return s.read_only ? rowKey(s) : s.name;
+}
 
 // --- Helpers ---
 
@@ -75,6 +96,8 @@ interface MenuState {
   y: number;
   rows: Record<string, string>[];
   sliceNames?: string[];
+  /** The row belongs to another project member's slice: open/SSH only. */
+  readOnly?: boolean;
 }
 
 // --- Main component ---
@@ -116,6 +139,45 @@ export default React.memo(function AllSliversView({
   useEffect(() => {
     try { localStorage.setItem('loomai.fabric.hideTerminalSlices', hideTerminal ? '1' : '0'); } catch {}
   }, [hideTerminal]);
+
+  // fabric.show_project_slices: also list other members' slices (read-only).
+  // null until the setting is known, so the checkbox never shows a guess.
+  const [showProjectSlices, setShowProjectSlices] = useState<boolean | null>(null);
+  const [projectSlicesBusy, setProjectSlicesBusy] = useState(false);
+  const [projectSlicesError, setProjectSlicesError] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    Promise.resolve()
+      .then(() => api.getSettings())
+      .then((s) => { if (!cancelled) setShowProjectSlices(!!s?.fabric?.show_project_slices); })
+      .catch(() => { /* leave the toggle disabled when settings cannot be read */ });
+    return () => { cancelled = true; };
+  }, []);
+  const handleToggleProjectSlices = useCallback(async (show: boolean) => {
+    setProjectSlicesBusy(true);
+    setProjectSlicesError('');
+    try {
+      const saved = await api.setShowProjectSlices(show);
+      setShowProjectSlices(!!saved?.fabric?.show_project_slices);
+      onRefreshSlices();
+    } catch (e: any) {
+      setProjectSlicesError(e?.message || 'Could not change the setting');
+      // The settings route can fail after it has written the file (applying
+      // the update is a later step), so the saved value is unknown here:
+      // read it back rather than assume the old one still holds.
+      try {
+        const current = await api.getSettings();
+        const persisted = !!current?.fabric?.show_project_slices;
+        setShowProjectSlices(persisted);
+        if (persisted === show) onRefreshSlices();
+      } catch {
+        // Unknown state: disable the toggle instead of showing a guess.
+        setShowProjectSlices(null);
+      }
+    } finally {
+      setProjectSlicesBusy(false);
+    }
+  }, [onRefreshSlices]);
   // Sort state for slice rows
   const [sliceSort, setSliceSort] = useState<'name' | 'state' | 'lease_end' | 'nodes' | 'networks'>('name');
   const [sliceSortDir, setSliceSortDir] = useState<'asc' | 'desc'>('asc');
@@ -129,14 +191,15 @@ export default React.memo(function AllSliversView({
 
   const cacheCurrentSliceData = useCallback((data: SliceData | null | undefined) => {
     if (!data?.name) return false;
+    const key = rowKey(data);
     setSliceCache(prev => {
-      const existing = prev.get(data.name);
+      const existing = prev.get(key);
       if (existing === data) return prev;
       try {
         if (existing && JSON.stringify(existing) === JSON.stringify(data)) return prev;
       } catch {}
       const next = new Map(prev);
-      next.set(data.name, data);
+      next.set(key, data);
       return next;
     });
     return true;
@@ -173,7 +236,7 @@ export default React.memo(function AllSliversView({
     // Fetch if not cached. If the selected slice is already loaded by the
     // parent view, reuse that current LoomAI model instead of pulling it again.
     if (!sliceCache.has(name) && !loadingSlices.has(name)) {
-      if (currentSliceData && (currentSliceData.name === name || currentSliceData.id === name)) {
+      if (currentSliceData && rowKey(currentSliceData) === name) {
         cacheCurrentSliceData(currentSliceData);
         return;
       }
@@ -191,7 +254,7 @@ export default React.memo(function AllSliversView({
 
   // Refresh a single slice's cache
   const refreshSliceCache = useCallback(async (name: string, forceFetch = false) => {
-    if (!forceFetch && currentSliceData && (currentSliceData.name === name || currentSliceData.id === name)) {
+    if (!forceFetch && currentSliceData && rowKey(currentSliceData) === name) {
       cacheCurrentSliceData(currentSliceData);
       return;
     }
@@ -210,11 +273,12 @@ export default React.memo(function AllSliversView({
   const prevSliceStatesRef = useRef<Record<string, string>>({});
   useEffect(() => {
     for (const s of slices) {
-      const prev = prevSliceStatesRef.current[s.name];
-      if (prev && prev !== s.state && expandedSlices.has(s.name) && sliceCache.has(s.name)) {
-        refreshSliceCache(s.name);
+      const k = rowKey(s);
+      const prev = prevSliceStatesRef.current[k];
+      if (prev && prev !== s.state && expandedSlices.has(k) && sliceCache.has(k)) {
+        refreshSliceCache(k);
       }
-      prevSliceStatesRef.current[s.name] = s.state;
+      prevSliceStatesRef.current[k] = s.state;
     }
   }, [slices, expandedSlices, sliceCache, refreshSliceCache]);
 
@@ -318,11 +382,10 @@ export default React.memo(function AllSliversView({
     })) return;
     setDeleting(true);
     try {
-      // Delete whole slices (rows are keyed by name; resolve to the id)
-      for (const name of selectedSliceNames) {
-        const id = slices.find(s => s.name === name)?.id ?? name;
+      // Delete whole slices (rows are keyed by id)
+      for (const id of selectedSliceNames) {
         await onDeleteSlice(id);
-        setSliceCache(prev => { const n = new Map(prev); n.delete(name); return n; });
+        setSliceCache(prev => { const n = new Map(prev); n.delete(id); return n; });
       }
       // Delete individual nodes
       for (const { sliceName, nodeName } of selectedNodeKeys) {
@@ -372,7 +435,7 @@ export default React.memo(function AllSliversView({
       if (s.name.toLowerCase().includes(lower)) return true;
       if (s.state.toLowerCase().includes(lower)) return true;
       // Also check cached child data
-      const cached = sliceCache.get(s.name);
+      const cached = sliceCache.get(rowKey(s));
       if (cached) {
         for (const node of cached.nodes) {
           if (node.name.toLowerCase().includes(lower)) return true;
@@ -407,20 +470,20 @@ export default React.memo(function AllSliversView({
         case 'name': av = a.name.toLowerCase(); bv = b.name.toLowerCase(); break;
         case 'state': av = a.state.toLowerCase(); bv = b.state.toLowerCase(); break;
         case 'lease_end': {
-          const ca = sliceCache.get(a.name);
-          const cb = sliceCache.get(b.name);
+          const ca = sliceCache.get(rowKey(a));
+          const cb = sliceCache.get(rowKey(b));
           av = ca?.lease_end || a.lease_end || '';
           bv = cb?.lease_end || b.lease_end || '';
           break;
         }
         case 'nodes': {
-          av = sliceCache.get(a.name)?.nodes.length ?? -1;
-          bv = sliceCache.get(b.name)?.nodes.length ?? -1;
+          av = sliceCache.get(rowKey(a))?.nodes.length ?? -1;
+          bv = sliceCache.get(rowKey(b))?.nodes.length ?? -1;
           break;
         }
         case 'networks': {
-          av = sliceCache.get(a.name)?.networks.length ?? -1;
-          bv = sliceCache.get(b.name)?.networks.length ?? -1;
+          av = sliceCache.get(rowKey(a))?.networks.length ?? -1;
+          bv = sliceCache.get(rowKey(b))?.networks.length ?? -1;
           break;
         }
       }
@@ -484,23 +547,25 @@ export default React.memo(function AllSliversView({
 
   // --- Context menu ---
 
-  const handleSliceContextMenu = useCallback((e: React.MouseEvent, sliceName: string) => {
+  const handleSliceContextMenu = useCallback((e: React.MouseEvent, key: string, readOnly = false) => {
     e.preventDefault();
     if (!onContextAction) return;
-    setMenu({ x: e.clientX, y: e.clientY, rows: [], sliceNames: [sliceName] });
+    setMenu({ x: e.clientX, y: e.clientY, rows: [], sliceNames: [key], readOnly });
   }, [onContextAction]);
 
-  const handleResourceContextMenu = useCallback((e: React.MouseEvent, sliceName: string, row: Record<string, string>) => {
+  // ``target`` is the row's sshTarget(): name for the user's own slice, UUID
+  // for a project member's (whose menu offers open and SSH only).
+  const handleResourceContextMenu = useCallback((e: React.MouseEvent, target: string, row: Record<string, string>, readOnly = false) => {
     e.preventDefault();
     if (!onContextAction) return;
-    setMenu({ x: e.clientX, y: e.clientY, rows: [{ ...row, slice_name: sliceName }], sliceNames: undefined });
+    setMenu({ x: e.clientX, y: e.clientY, rows: [{ ...row, slice_name: target }], sliceNames: readOnly ? [target] : undefined, readOnly });
   }, [onContextAction]);
 
   const renderContextMenu = () => {
     if (!menu || !onContextAction) return null;
-    const { rows, sliceNames } = menu;
-    const hasSlices = sliceNames && sliceNames.length > 0;
-    const singleNode = rows.length === 1 && rows[0].element_type === 'node' ? rows[0] : null;
+    const { rows, sliceNames, readOnly } = menu;
+    const hasSlices = !readOnly && sliceNames && sliceNames.length > 0;
+    const singleNode = !readOnly && rows.length === 1 && rows[0].element_type === 'node' ? rows[0] : null;
     const vmsWithIp = rows.filter(r => r.element_type === 'node' && r.management_ip);
 
     // Compatible recipes (single VM with IP only)
@@ -522,13 +587,14 @@ export default React.memo(function AllSliversView({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Open in Editor */}
-        {hasSlices && sliceNames!.length === 1 && (
+        {sliceNames && sliceNames.length === 1 && (rows.length === 0 || !readOnly) && (
           <button
             className="graph-context-menu-item"
+            data-testid="fabric-slice-menu-open"
             onClick={() => {
-              const sliceName = sliceNames![0];
-              const entry = slices.find(s => s.name === sliceName);
-              onSliceSelect(entry?.id || sliceName, sliceCache.get(sliceName));
+              const key = sliceNames![0];
+              const entry = slices.find(s => rowKey(s) === key);
+              onSliceSelect(entry?.id || key, sliceCache.get(key));
               setMenu(null);
             }}
           >
@@ -541,7 +607,8 @@ export default React.memo(function AllSliversView({
           <button
             className="graph-context-menu-item"
             onClick={() => {
-              onContextAction({ type: 'open-boot-log', elements: [], sliceNames });
+              const s = slices.find(sl => rowKey(sl) === sliceNames![0]);
+              onContextAction({ type: 'open-boot-log', elements: [], sliceNames: [s ? sshTarget(s) : sliceNames![0]] });
               setMenu(null);
             }}
           >
@@ -575,6 +642,50 @@ export default React.memo(function AllSliversView({
           </button>
         )}
 
+        {/* SSH key access — a slice's VMs, or the clicked VM */}
+        {hasSlices && sliceNames!.length === 1 && rows.length === 0 && (() => {
+          const s = slices.find(sl => rowKey(sl) === sliceNames![0]);
+          return s?.state === 'StableOK';
+        })() && (
+          <button
+            className="graph-context-menu-item"
+            data-testid="fabric-slice-menu-ssh-keys"
+            onClick={() => {
+              const s = slices.find(sl => rowKey(sl) === sliceNames![0]);
+              onContextAction({ type: 'manage-ssh-keys', elements: [], sliceNames: [s?.id || sliceNames![0]] });
+              setMenu(null);
+            }}
+          >
+            {'\u26BF'} SSH Key Access (all VMs)…
+          </button>
+        )}
+        {singleNode && singleNode.management_ip && (
+          <button
+            className="graph-context-menu-item"
+            data-testid="fabric-node-menu-ssh-keys"
+            onClick={() => {
+              onContextAction({ type: 'manage-ssh-keys', elements: [singleNode] });
+              setMenu(null);
+            }}
+          >
+            {'\u26BF'} SSH Key Access…
+          </button>
+        )}
+
+        {/* Public IPs — FABNetv4Ext / FABNetv6Ext network */}
+        {!readOnly && rows.length === 1 && rows[0].element_type === 'network' && isExtNetworkType(rows[0].type) && (
+          <button
+            className="graph-context-menu-item"
+            data-testid="fabric-network-menu-public-ips"
+            onClick={() => {
+              onContextAction({ type: 'request-public-ip', elements: rows, networkName: rows[0].name });
+              setMenu(null);
+            }}
+          >
+            {'\u2295'} Public IPs…
+          </button>
+        )}
+
         {/* Recipes */}
         {compatibleRecipes.length > 0 && (
           <>
@@ -595,11 +706,11 @@ export default React.memo(function AllSliversView({
           </>
         )}
 
-        <div className="graph-context-menu-sep" />
+        {!readOnly && <div className="graph-context-menu-sep" />}
 
         {/* Archive (hide) terminal slice */}
         {hasSlices && sliceNames!.length === 1 && onArchiveSlice && (() => {
-          const s = slices.find(sl => sl.name === sliceNames![0]);
+          const s = slices.find(sl => rowKey(sl) === sliceNames![0]);
           return s && TERMINAL_STATES.has(s.state);
         })() && (
           <button
@@ -617,6 +728,7 @@ export default React.memo(function AllSliversView({
         {hasSlices && (
           <button
             className="graph-context-menu-item danger"
+            data-testid="fabric-slice-menu-delete"
             onClick={() => {
               onContextAction({ type: 'delete-slice', elements: [], sliceNames });
               setMenu(null);
@@ -627,7 +739,7 @@ export default React.memo(function AllSliversView({
         )}
 
         {/* Delete node/network */}
-        {rows.length > 0 && !hasSlices && (
+        {rows.length > 0 && !hasSlices && !readOnly && (
           <button
             className="graph-context-menu-item danger"
             onClick={() => {
@@ -676,12 +788,43 @@ export default React.memo(function AllSliversView({
     );
   }, [filterText, lower]);
 
+  // Project members' slices are read-only: never selectable for bulk delete.
+  const ownFiltered = filteredSlices.filter(s => !s.read_only);
+  const showOwner = slices.some(s => s.read_only);
+  const colCount = showOwner ? 9 : 8;
+
   // --- Render ---
 
+  const projectSlicesToggle = (
+    <Tooltip text={projectSlicesError || "Also list slices other members created in this project. They are read-only: you can view them, and open terminals, files and tunnels if the owner added your slice key to the VM. Which slices FABRIC returns depends on your project role."}>
+      <label
+        className="sliver-action-toggle"
+        data-help-id="settings.project-slices"
+        style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, marginLeft: 8, whiteSpace: 'nowrap', cursor: showProjectSlices === null ? 'default' : 'pointer' }}
+      >
+        <input
+          type="checkbox"
+          checked={!!showProjectSlices}
+          disabled={showProjectSlices === null || projectSlicesBusy}
+          onChange={(e) => handleToggleProjectSlices(e.target.checked)}
+          data-testid="show-project-slices"
+        />
+        Project members&apos; slices
+        {projectSlicesError && <span style={{ color: 'var(--fabric-coral)' }} data-testid="show-project-slices-error">(failed)</span>}
+      </label>
+    </Tooltip>
+  );
+
   if (slices.length === 0) {
+    // Someone with no slices of their own still needs the toggle: it is the
+    // only way to bring project members' slices into the list.
     return (
-      <div className="all-slivers-view">
-        <div className="sliver-empty">No slices available</div>
+      <div className="all-slivers-view" data-testid="fabric-slice-list-empty">
+        <div className="sliver-action-bar">{projectSlicesToggle}</div>
+        <div className="sliver-empty">
+          No slices available
+          {showProjectSlices === false && '. Tick “Project members’ slices” to also list slices other members of this project created.'}
+        </div>
       </div>
     );
   }
@@ -704,6 +847,7 @@ export default React.memo(function AllSliversView({
         <span className="sliver-filter-count">
           {filteredSlices.length} of {slices.length} slices
         </span>
+        {projectSlicesToggle}
         <Tooltip text="Hide slices in Dead, Closing, or StableError states. Counts above reflect the current filter.">
           <label
             className="sliver-action-toggle"
@@ -729,13 +873,13 @@ export default React.memo(function AllSliversView({
             className="sliver-action-btn"
             onClick={() => {
               const allKeys = new Set(selectedItems);
-              for (const s of filteredSlices) allKeys.add(sliceKey(s.name));
+              for (const s of filteredSlices) if (!s.read_only) allKeys.add(sliceKey(rowKey(s)));
               setSelectedItems(allKeys);
             }}
             data-help-id="sliver.select-all"
             data-testid="fabric-slice-select-all"
           >
-            Select All ({filteredSlices.length})
+            Select All ({ownFiltered.length})
           </button>
         </Tooltip>
         {totalSelected > 0 && (
@@ -788,13 +932,13 @@ export default React.memo(function AllSliversView({
                 <Tooltip text="Toggle selection of all filtered slices">
                   <input
                     type="checkbox"
-                    checked={filteredSlices.length > 0 && filteredSlices.every(s => selectedItems.has(sliceKey(s.name)))}
+                    checked={ownFiltered.length > 0 && ownFiltered.every(s => selectedItems.has(sliceKey(rowKey(s))))}
                     onChange={(e) => {
                       const next = new Set(selectedItems);
                       if (e.target.checked) {
-                        for (const s of filteredSlices) next.add(sliceKey(s.name));
+                        for (const s of ownFiltered) next.add(sliceKey(rowKey(s)));
                       } else {
-                        for (const s of filteredSlices) next.delete(sliceKey(s.name));
+                        for (const s of ownFiltered) next.delete(sliceKey(rowKey(s)));
                       }
                       setSelectedItems(next);
                     }}
@@ -817,15 +961,19 @@ export default React.memo(function AllSliversView({
               <th onClick={() => handleSliceHeaderClick('networks')}>
                 Networks {sortArrow('networks', sliceSort, sliceSortDir)}
               </th>
+              {showOwner && <th>Owner</th>}
               <th>Errors</th>
             </tr>
           </thead>
           <tbody>
             {sortedSlices.map((slice, sliceIndex) => {
-              const isExpanded = expandedSlices.has(slice.name);
-              const isLoading = loadingSlices.has(slice.name);
-              const cached = sliceCache.get(slice.name);
-              const sk = sliceKey(slice.name);
+              const rk = rowKey(slice);
+              const readOnly = !!slice.read_only;
+              const target = sshTarget(slice);
+              const isExpanded = expandedSlices.has(rk);
+              const isLoading = loadingSlices.has(rk);
+              const cached = sliceCache.get(rk);
+              const sk = sliceKey(rk);
               const sliceChecked = selectedItems.has(sk);
               const groupClass = sliceIndex % 2 === 0 ? 'slice-group-even' : 'slice-group-odd';
               const federatedLink = federatedSliceLinks?.[slice.id] || federatedSliceLinks?.[slice.name];
@@ -858,26 +1006,29 @@ export default React.memo(function AllSliversView({
               return [
                 // Slice row
                 <tr
-                  key={slice.name}
-                  className={`slice-row ${sliceChecked ? 'multi-selected' : ''} ${selectedSliceId === slice.id ? 'active-slice' : ''}`}
+                  key={rk}
+                  className={`slice-row ${sliceChecked ? 'multi-selected' : ''} ${selectedSliceId === slice.id ? 'active-slice' : ''} ${readOnly ? 'read-only-slice' : ''}`}
                   data-testid="fabric-slice-row"
                   data-slice-id={slice.id}
                   data-slice-name={slice.name}
                   data-slice-state={slice.state}
-                  onContextMenu={(e) => handleSliceContextMenu(e, slice.name)}
+                  data-read-only={readOnly ? 'true' : undefined}
+                  onContextMenu={(e) => handleSliceContextMenu(e, rk, readOnly)}
                   onDoubleClick={() => onSliceSelect(slice.id, cached)}
                 >
                   <td className="sliver-checkbox-col" onClick={e => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={sliceChecked}
-                      onChange={() => toggleItem(sk)}
-                    />
+                    {!readOnly && (
+                      <input
+                        type="checkbox"
+                        checked={sliceChecked}
+                        onChange={() => toggleItem(sk)}
+                      />
+                    )}
                   </td>
                   <td className="slice-expand-col">
                     <button
                       className={`slice-expand-btn ${isExpanded ? 'expanded' : ''}`}
-                      onClick={(e) => { e.stopPropagation(); toggleExpand(slice.name); }}
+                      onClick={(e) => { e.stopPropagation(); toggleExpand(rk); }}
                       title={isExpanded ? 'Collapse' : 'Expand'}
                       aria-label={isExpanded ? `Collapse ${slice.name}` : `Expand ${slice.name}`}
                       data-testid="fabric-slice-expand"
@@ -909,6 +1060,11 @@ export default React.memo(function AllSliversView({
                   <td>{(cached?.lease_end || slice.lease_end) ? formatLeaseEnd(cached?.lease_end || slice.lease_end || '') : <span className="sliver-cell-muted">{'\u2014'}</span>}</td>
                   <td>{nodeCount}</td>
                   <td>{netCount}</td>
+                  {showOwner && (
+                    <td className="slice-owner-cell" title={readOnly ? `Read-only: owned by ${slice.owner_email || 'another project member'}` : 'Your slice'}>
+                      {readOnly ? (slice.owner_email || 'project member') : <span className="sliver-cell-muted">you</span>}
+                    </td>
+                  )}
                   <td>
                     {errorCount === 0 ? (
                       <span className="sliver-cell-muted">0</span>
@@ -917,7 +1073,7 @@ export default React.memo(function AllSliversView({
                     )}
                     <button
                       className="slice-refresh-btn"
-                      onClick={(e) => { e.stopPropagation(); refreshSliceCache(slice.name, true); }}
+                      onClick={(e) => { e.stopPropagation(); refreshSliceCache(rk, true); }}
                       title="Refresh slice data"
                       disabled={isLoading}
                       data-testid="fabric-slice-refresh-row"
@@ -929,8 +1085,8 @@ export default React.memo(function AllSliversView({
 
                 // Expanded child rows
                 ...(isExpanded ? [
-                  <tr key={`${slice.name}-detail`} className={`fabric-slice-detail-row ${groupClass}`}>
-                    <td colSpan={8}>
+                  <tr key={`${rk}-detail`} className={`fabric-slice-detail-row ${groupClass}`}>
+                    <td colSpan={colCount}>
                       <div className="fabric-slice-detail">
                         {isLoading && !cached ? (
                           <div className="fabric-slice-detail-message">Loading FABRIC resources...</div>
@@ -949,7 +1105,7 @@ export default React.memo(function AllSliversView({
                             </thead>
                             <tbody>
                               {filteredNodes.map(node => {
-                                const nk = nodeKey(slice.name, node.name);
+                                const nk = nodeKey(rk, node.name);
                                 const checked = selectedItems.has(nk);
                                 const displayState = TERMINAL_STATES.has(slice.state) ? slice.state : node.reservation_state;
                                 const clickData: Record<string, string> = {
@@ -965,16 +1121,16 @@ export default React.memo(function AllSliversView({
                                 };
                                 return (
                                   <tr
-                                    key={`${slice.name}-node-${node.name}`}
+                                    key={`${rk}-node-${node.name}`}
                                     className={checked ? 'multi-selected' : ''}
                                     data-testid="fabric-resource-row"
                                     data-resource-type="node"
                                     data-slice-name={slice.name}
                                     data-resource-name={node.name}
-                                    onContextMenu={(e) => handleResourceContextMenu(e, slice.name, clickData)}
+                                    onContextMenu={(e) => handleResourceContextMenu(e, target, clickData, readOnly)}
                                   >
                                     <td>
-                                      <input type="checkbox" checked={checked} onChange={() => toggleItem(nk)} onClick={e => e.stopPropagation()} />
+                                      {!readOnly && <input type="checkbox" checked={checked} onChange={() => toggleItem(nk)} onClick={e => e.stopPropagation()} />}
                                       <span className="sliver-type-badge node">VM</span>
                                     </td>
                                     <td className="fabric-slice-resource-name" title={node.name}>{node.name}</td>
@@ -995,7 +1151,7 @@ export default React.memo(function AllSliversView({
                                           className="fabric-slice-ssh-btn"
                                           onClick={(e) => {
                                             e.stopPropagation();
-                                            onContextAction({ type: 'terminal', elements: [clickData], sliceNames: [slice.name] });
+                                            onContextAction({ type: 'terminal', elements: [clickData], sliceNames: [target] });
                                           }}
                                           title={`Open SSH terminal to ${node.name}`}
                                           data-testid="fabric-resource-open-terminal"
@@ -1009,7 +1165,7 @@ export default React.memo(function AllSliversView({
                                 );
                               })}
                               {filteredNets.map(net => {
-                                const nk = netKey(slice.name, net.name);
+                                const nk = netKey(rk, net.name);
                                 const checked = selectedItems.has(nk);
                                 const clickData: Record<string, string> = {
                                   element_type: 'network',
@@ -1022,16 +1178,16 @@ export default React.memo(function AllSliversView({
                                 };
                                 return (
                                   <tr
-                                    key={`${slice.name}-net-${net.name}`}
+                                    key={`${rk}-net-${net.name}`}
                                     className={checked ? 'multi-selected' : ''}
                                     data-testid="fabric-resource-row"
                                     data-resource-type="network"
                                     data-slice-name={slice.name}
                                     data-resource-name={net.name}
-                                    onContextMenu={(e) => handleResourceContextMenu(e, slice.name, clickData)}
+                                    onContextMenu={(e) => handleResourceContextMenu(e, target, clickData, readOnly)}
                                   >
                                     <td>
-                                      <input type="checkbox" checked={checked} onChange={() => toggleItem(nk)} onClick={e => e.stopPropagation()} />
+                                      {!readOnly && <input type="checkbox" checked={checked} onChange={() => toggleItem(nk)} onClick={e => e.stopPropagation()} />}
                                       <span className="sliver-type-badge network">Network</span>
                                     </td>
                                     <td className="fabric-slice-resource-name" title={net.name}>{net.name}</td>
@@ -1044,7 +1200,7 @@ export default React.memo(function AllSliversView({
                                 );
                               })}
                               {filteredFacilityPorts.map(fp => {
-                                const fk = fpKey(slice.name, fp.name);
+                                const fk = fpKey(rk, fp.name);
                                 const checked = selectedItems.has(fk);
                                 const apiManaged = !fp.derived_from_graph;
                                 const clickData: Record<string, string> = {
@@ -1057,16 +1213,16 @@ export default React.memo(function AllSliversView({
                                 };
                                 return (
                                   <tr
-                                    key={`${slice.name}-fp-${fp.name}`}
+                                    key={`${rk}-fp-${fp.name}`}
                                     className={checked ? 'multi-selected' : ''}
                                     data-testid="fabric-resource-row"
                                     data-resource-type="facility-port"
                                     data-slice-name={slice.name}
                                     data-resource-name={fp.name}
-                                    onContextMenu={apiManaged ? (e) => handleResourceContextMenu(e, slice.name, clickData) : undefined}
+                                    onContextMenu={apiManaged && !readOnly ? (e) => handleResourceContextMenu(e, target, clickData, readOnly) : undefined}
                                   >
                                     <td>
-                                      {apiManaged && <input type="checkbox" checked={checked} onChange={() => toggleItem(fk)} onClick={e => e.stopPropagation()} />}
+                                      {apiManaged && !readOnly && <input type="checkbox" checked={checked} onChange={() => toggleItem(fk)} onClick={e => e.stopPropagation()} />}
                                       <span className="sliver-type-badge facility-port">Facility Port</span>
                                     </td>
                                     <td className="fabric-slice-resource-name" title={fp.name}>{fp.name}</td>
@@ -1079,7 +1235,7 @@ export default React.memo(function AllSliversView({
                                 );
                               })}
                               {filteredPortMirrors.map(pm => {
-                                const pk = pmKey(slice.name, pm.name);
+                                const pk = pmKey(rk, pm.name);
                                 const checked = selectedItems.has(pk);
                                 const clickData: Record<string, string> = {
                                   element_type: 'port-mirror',
@@ -1091,16 +1247,16 @@ export default React.memo(function AllSliversView({
                                 };
                                 return (
                                   <tr
-                                    key={`${slice.name}-pm-${pm.name}`}
+                                    key={`${rk}-pm-${pm.name}`}
                                     className={checked ? 'multi-selected' : ''}
                                     data-testid="fabric-resource-row"
                                     data-resource-type="port-mirror"
                                     data-slice-name={slice.name}
                                     data-resource-name={pm.name}
-                                    onContextMenu={(e) => handleResourceContextMenu(e, slice.name, clickData)}
+                                    onContextMenu={(e) => handleResourceContextMenu(e, target, clickData, readOnly)}
                                   >
                                     <td>
-                                      <input type="checkbox" checked={checked} onChange={() => toggleItem(pk)} onClick={e => e.stopPropagation()} />
+                                      {!readOnly && <input type="checkbox" checked={checked} onChange={() => toggleItem(pk)} onClick={e => e.stopPropagation()} />}
                                       <span className="sliver-type-badge port-mirror">Port Mirror</span>
                                     </td>
                                     <td className="fabric-slice-resource-name" title={pm.name}>{pm.name}</td>
@@ -1114,13 +1270,27 @@ export default React.memo(function AllSliversView({
                                   </tr>
                                 );
                               })}
-                              {filteredErrors.map((err, idx) => (
-                                <tr key={`${slice.name}-error-${idx}`} data-testid="fabric-resource-row" data-resource-type="error" data-slice-name={slice.name} data-resource-name={err.sliver || 'Slice'}>
-                                  <td><span className="sliver-type-badge error">Error</span></td>
-                                  <td className="fabric-slice-resource-name">{err.sliver || 'Slice'}</td>
-                                  <td colSpan={5} className="fabric-slice-error-message">{err.message}</td>
-                                </tr>
-                              ))}
+                              {(() => {
+                                // One "Explain this failure" button per slice, on its root-cause error.
+                                const rootErr = pickRootError(filteredErrors);
+                                return filteredErrors.map((err, idx) => (
+                                  <tr key={`${rk}-error-${idx}`} data-testid="fabric-resource-row" data-resource-type="error" data-slice-name={slice.name} data-resource-name={err.sliver || 'Slice'}>
+                                    <td><span className="sliver-type-badge error">Error</span></td>
+                                    <td className="fabric-slice-resource-name">{err.sliver || 'Slice'}</td>
+                                    <td colSpan={5} className="fabric-slice-error-message">
+                                      <FailureExplanationCard
+                                        raw={err.message}
+                                        explanation={err.explanation}
+                                        source="slice"
+                                        slice={{ id: slice.id, name: slice.name, state: slice.state }}
+                                        showExplainButton={err === rootErr}
+                                        compact
+                                        data-testid="fabric-error-card"
+                                      />
+                                    </td>
+                                  </tr>
+                                ));
+                              })()}
                               {visibleResourceCount === 0 && (
                                 <tr>
                                   <td colSpan={7} className="fabric-slice-detail-message">

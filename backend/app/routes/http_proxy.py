@@ -77,17 +77,8 @@ def _get_vm_ssh(slice_name: str, node_name: str) -> tuple[paramiko.SSHClient, pa
                 _conn_cache.pop(key, None)
 
     # Look up management IP and username via FABlib
-    fablib = get_fablib()
-    from app.slice_registry import get_slice_uuid
-    uuid = get_slice_uuid(slice_name)
-    if uuid:
-        try:
-            slice_obj = fablib.get_slice(slice_id=uuid)
-        except Exception:
-            logger.debug("Slice lookup by UUID %s failed, falling back to name %r", uuid, slice_name, exc_info=True)
-            slice_obj = fablib.get_slice(slice_name)
-    else:
-        slice_obj = fablib.get_slice(slice_name)
+    from app.project_slices import lookup_fabric_slice
+    slice_obj = lookup_fabric_slice(get_fablib(), slice_name, allow_shared=True)
     node_obj = slice_obj.get_node(node_name)
     mgmt_ip = str(node_obj.get_management_ip())
     if not mgmt_ip:

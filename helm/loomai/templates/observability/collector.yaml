@@ -1,0 +1,162 @@
+{{- if .Values.observability.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "loomai.fullname" . }}-otel-collector
+  labels:
+    {{- include "loomai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+data:
+  config.yaml: |-
+{{ .Files.Get "files/otel-collector-config.yaml" | indent 4 }}
+  {{- if .Values.observability.remote.endpoint }}
+  remote.yaml: |-
+{{ .Files.Get "files/otel-collector-remote.yaml" | indent 4 }}
+  {{- end }}
+  {{- if .Values.observability.langfuse.enabled }}
+  langfuse.yaml: |-
+{{ .Files.Get "files/otel-collector-langfuse.yaml" | indent 4 }}
+  {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "loomai.fullname" . }}-otel-collector
+  labels:
+    {{- include "loomai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+spec:
+  replicas: {{ .Values.observability.collector.replicas }}
+  selector:
+    matchLabels:
+      {{- include "loomai.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: otel-collector
+  template:
+    metadata:
+      labels:
+        {{- include "loomai.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: otel-collector
+      annotations:
+        checksum/config: {{ printf "%s%s%s%s%v" (.Files.Get "files/otel-collector-config.yaml") (.Files.Get "files/otel-collector-remote.yaml") (.Files.Get "files/otel-collector-langfuse.yaml") .Values.observability.remote.endpoint .Values.observability.langfuse.enabled | sha256sum }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+      containers:
+        - name: otel-collector
+          image: "{{ .Values.observability.collector.image.name }}:{{ .Values.observability.collector.image.tag }}"
+          args:
+            - --config=/etc/otelcol/config.yaml
+            {{- if .Values.observability.remote.endpoint }}
+            - --config=/etc/otelcol/remote.yaml
+            {{- end }}
+            {{- if .Values.observability.langfuse.enabled }}
+            - --config=/etc/otelcol/langfuse.yaml
+            {{- end }}
+          env:
+            - name: OTEL_TRACES_BACKEND
+              value: {{ .Values.observability.collector.tracesBackend | quote }}
+            {{- if .Values.observability.remote.endpoint }}
+            - name: OTEL_REMOTE_ENDPOINT
+              value: {{ .Values.observability.remote.endpoint | quote }}
+            - name: LOOMAI_HUB_METRICS_TARGET
+              value: {{ printf "%s:8081" (include "loomai.hub.fullname" .) | quote }}
+            - name: OTEL_REMOTE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.observability.remote.existingSecret | default (printf "%s-otel-remote" (include "loomai.fullname" .)) }}
+                  key: token
+            {{- end }}
+            {{- if .Values.observability.langfuse.enabled }}
+            - name: LANGFUSE_HOST
+              value: {{ required "observability.langfuse.host is required" .Values.observability.langfuse.host | trimSuffix "/" | quote }}
+            - name: LANGFUSE_PUBLIC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "observability.langfuse.existingSecret is required" .Values.observability.langfuse.existingSecret }}
+                  key: public_key
+            - name: LANGFUSE_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.observability.langfuse.existingSecret }}
+                  key: secret_key
+            {{- end }}
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: prom
+              containerPort: 8889
+            {{- if .Values.observability.langfuse.enabled }}
+            - name: otlp-langfuse
+              containerPort: 4319
+            {{- end }}
+            - name: health
+              containerPort: 13133
+          readinessProbe:
+            httpGet:
+              path: /
+              port: health
+          livenessProbe:
+            httpGet:
+              path: /
+              port: health
+          resources:
+            {{- toYaml .Values.observability.collector.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/otelcol
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "loomai.fullname" . }}-otel-collector
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "loomai.fullname" . }}-otel-collector
+  labels:
+    {{- include "loomai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+  {{- if .Values.observability.collector.prometheusScrapeAnnotations }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8889"
+    prometheus.io/path: /metrics
+  {{- end }}
+spec:
+  selector:
+    {{- include "loomai.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: prom
+      port: 8889
+      targetPort: prom
+    {{- if .Values.observability.langfuse.enabled }}
+    - name: otlp-langfuse
+      port: 4319
+      targetPort: otlp-langfuse
+    {{- end }}
+{{- if and .Values.observability.remote.endpoint .Values.observability.remote.token (not .Values.observability.remote.existingSecret) }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "loomai.fullname" . }}-otel-remote
+  labels:
+    {{- include "loomai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: otel-collector
+type: Opaque
+stringData:
+  token: {{ .Values.observability.remote.token | quote }}
+{{- end }}
+{{- end }}

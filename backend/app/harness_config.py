@@ -191,6 +191,10 @@ other external harnesses launched from the LoomAI container.
   before `run_weave` or `publish_artifact`.
 - For destructive actions, act only on the exact requested slice or artifact
   and require scoped confirmation for delete/recreate operations.
+- By default the user must approve each shell command you run (Configure >
+  AI Tools > "Ask before coding agents run shell commands"). Prefer one
+  well-scoped command per step so approvals stay meaningful, and do not try
+  to work around a declined or pending approval.
 - Harness config files under `/home/fabric/work` and `/home/fabric` are
   LoomAI-generated defaults. Put user-specific overrides in those runtime files;
   `loomai tools sync` preserves unowned keys and user files while restoring
@@ -230,6 +234,163 @@ def _runtime_ai_settings() -> dict[str, Any]:
         return dict(load_settings().get("ai", {}) or {})
     except Exception:
         return {}
+
+
+# ---------------------------------------------------------------------------
+# Command approval (ai.harness_command_approval)
+# ---------------------------------------------------------------------------
+#
+# The coding harnesses run in the same container as the user's FABRIC token,
+# so by default every harness that has a permission mechanism asks before it
+# runs a shell command. The generated configs are merged into user files with
+# ``_merge_json_file``, where existing values always win, so a plain merge
+# could never flip a permission that LoomAI wrote earlier. Each toggled value
+# is therefore reconciled explicitly:
+#
+# * Turning approval ON rewrites a LoomAI-owned key whenever it holds either
+#   mode's generated value (or is missing). This fails safe: a config that
+#   still carries the old "allow" is tightened even if LoomAI never recorded
+#   writing it.
+# * Turning approval OFF rewrites a key back only when it still holds the
+#   value LoomAI wrote last time (recorded per harness in
+#   ``COMMAND_APPROVAL_STATE``). A user who set "ask" by hand while approval
+#   was already off keeps it.
+# * A value matching neither generated value, a permission block the user
+#   replaced with a different shape (e.g. ``"bash": "ask"``), and keys LoomAI
+#   never generates are user-owned and left alone. Adding a narrower key
+#   (``"git status*": "allow"``) is the supported way to pre-approve commands
+#   while approval is on.
+
+COMMAND_APPROVAL_SETTING = "ai.harness_command_approval"
+COMMAND_APPROVAL_STATE = Path(".loomai") / "harness-defaults" / "command-approval.json"
+# Harnesses whose generated config changes with the setting.
+COMMAND_APPROVAL_HARNESSES: tuple[str, ...] = ("opencode", "pi", "claude", "codex", "goose")
+CODEX_APPROVAL_POLICY = "untrusted"
+GOOSE_APPROVAL_MODE = "smart_approve"
+# Claude Code Bash rules from the seeded settings.json allow-list that stay
+# allowed while approval is on: commands that only read.
+CLAUDE_READ_ONLY_BASH = frozenset({
+    "ls", "cat", "head", "tail", "wc", "diff", "grep", "rg", "pwd", "which", "type", "date",
+})
+_MISSING: Any = object()
+
+
+def _command_approval_enabled() -> bool:
+    """Current ``ai.harness_command_approval``; fails safe to True."""
+    ai_settings = _runtime_ai_settings()
+    try:
+        from app.settings_manager import harness_command_approval_from
+    except Exception:
+        return ai_settings.get("harness_command_approval", True) is not False
+    return harness_command_approval_from(ai_settings)
+
+
+class CommandApproval:
+    """The approval mode to render plus the mode each harness was last rendered in."""
+
+    def __init__(self, enabled: bool, applied: dict[str, bool] | None = None) -> None:
+        self.enabled = enabled
+        self.applied = dict(applied or {})
+
+    @classmethod
+    def load(cls, workspace: Path) -> "CommandApproval":
+        applied: dict[str, bool] = {}
+        try:
+            raw = json.loads((workspace / COMMAND_APPROVAL_STATE).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            raw = {}
+        harnesses = raw.get("harnesses") if isinstance(raw, dict) else None
+        if isinstance(harnesses, dict):
+            applied = {str(k): v for k, v in harnesses.items() if isinstance(v, bool)}
+        return cls(_command_approval_enabled(), applied)
+
+    def was_enabled(self, harness: str) -> bool:
+        # Configs rendered before this setting existed carry the "off" values.
+        return self.applied.get(harness, False)
+
+    def save(self, workspace: Path, harnesses: Iterable[str]) -> None:
+        harnesses = list(harnesses)
+        if not harnesses:
+            return
+        for name in harnesses:
+            self.applied[name] = self.enabled
+        path = workspace / COMMAND_APPROVAL_STATE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "setting": COMMAND_APPROVAL_SETTING,
+            "harnesses": dict(sorted(self.applied.items())),
+        }
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _toggled_leaves(
+    on: dict[str, Any], off: dict[str, Any], prefix: tuple[str, ...] = ()
+) -> list[tuple[tuple[str, ...], Any, Any]]:
+    """Key paths whose generated value differs between approval on and off."""
+    leaves: list[tuple[tuple[str, ...], Any, Any]] = []
+    for key in sorted(set(on) | set(off)):
+        on_value = on.get(key, _MISSING)
+        off_value = off.get(key, _MISSING)
+        if isinstance(on_value, dict) and isinstance(off_value, dict):
+            leaves.extend(_toggled_leaves(on_value, off_value, (*prefix, key)))
+        elif on_value != off_value:
+            leaves.append(((*prefix, key), on_value, off_value))
+    return leaves
+
+
+def _reconcile_approval_values(
+    config: dict[str, Any],
+    on: dict[str, Any],
+    off: dict[str, Any],
+    *,
+    enabled: bool,
+    was_enabled: bool,
+) -> bool:
+    """Flip LoomAI-owned toggled values in *config*; return whether it changed."""
+    changed = False
+    for key_path, on_value, off_value in _toggled_leaves(on, off):
+        parent: Any = config
+        for key in key_path[:-1]:
+            parent = parent.get(key) if isinstance(parent, dict) else None
+        if not isinstance(parent, dict):
+            continue  # block missing or replaced with another shape: user-owned
+        leaf = key_path[-1]
+        current = parent.get(leaf, _MISSING)
+        target = on_value if enabled else off_value
+        if enabled:
+            owned = current is _MISSING or current == on_value or current == off_value
+        else:
+            last_written = on_value if was_enabled else off_value
+            owned = current is _MISSING or current == last_written
+        if not owned or current == target:
+            continue
+        if target is _MISSING:
+            parent.pop(leaf, None)
+        else:
+            parent[leaf] = deepcopy(target)
+        changed = True
+    return changed
+
+
+def _merge_approval_json_file(
+    path: Path,
+    defaults: dict[str, Any],
+    on: dict[str, Any],
+    off: dict[str, Any],
+    *,
+    enabled: bool,
+    was_enabled: bool,
+) -> None:
+    """``_merge_json_file`` plus reconciliation of the approval-dependent keys."""
+    _merge_json_file(path, defaults)
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(config, dict) and _reconcile_approval_values(
+        config, on, off, enabled=enabled, was_enabled=was_enabled
+    ):
+        path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _model_id_from_entry(entry: Any) -> str:
@@ -469,25 +630,27 @@ def sync_harness_defaults(
     skills = _load_assets(shared_root / "skills")
     fabric_ai = _read_text(shared_root / "FABRIC_AI.md")
     agents_md = _shared_context(fabric_ai)
+    approval = CommandApproval.load(workspace)
 
     _write_managed_text(workspace / "AGENTS.md", agents_md)
     if "opencode" in selected:
-        _render_opencode(workspace, agents_md, agents, skills)
+        _render_opencode(workspace, agents_md, agents, skills, approval)
     if "aider" in selected:
         _render_aider(workspace, home, agents_md)
     if "crush" in selected:
         _render_crush(workspace, home, agents_md, agents, skills)
     if "goose" in selected:
-        _render_goose(workspace, home, agents_md, agents, skills)
+        _render_goose(workspace, home, agents_md, agents, skills, approval)
     if "pi" in selected:
-        _render_pi(workspace, home, agents_md, skills)
+        _render_pi(workspace, home, agents_md, skills, approval)
     if "codex" in selected:
-        _render_codex(workspace, home, agents_md, agents, skills)
+        _render_codex(workspace, home, agents_md, agents, skills, approval)
     if "claude" in selected:
-        _render_claude(workspace, home, agents_md, agents, skills)
+        _render_claude(workspace, home, agents_md, agents, skills, approval, shared_root=shared_root)
     if "antigravity" in selected:
         _render_antigravity(workspace, agents_md, agents, skills)
     _render_mapping(workspace)
+    approval.save(workspace, [name for name in selected if name in COMMAND_APPROVAL_HARNESSES])
 
     return {
         "workspace": str(workspace),
@@ -596,6 +759,11 @@ def reset_harness_defaults(
                 actual_path.chmod(0o755)
             reset_files += 1
 
+    if normalized in COMMAND_APPROVAL_HARNESSES and normalized != "claude":
+        # The reset files now carry the current approval mode's values.
+        # (~/.claude/settings.json is not a reset target, so Claude's state stays.)
+        CommandApproval.load(workspace).save(workspace, [normalized])
+
     return {
         "status": "ok",
         "workspace": str(workspace),
@@ -679,6 +847,10 @@ def harness_docs_markdown(
         "`loomai tools sync` and the Settings Configure/Sync action regenerate LoomAI-managed defaults while preserving user-owned files and unowned JSON keys.",
         "Use the Settings Reset action or `POST /api/ai/tools/harnesses/{name}/reset` only when you intend to discard local overrides for that harness.",
         "Use Settings Uninstall to remove installed packages and LoomAI-owned runtime state. Config is preserved by default; selecting the remove-configuration option calls `POST /api/ai/tools/{name}/uninstall?remove_config=true` and removes this harness's expected generated config files.",
+        "",
+        "## Command Approval",
+        "",
+        "`ai.harness_command_approval` (default on; Configure > AI Tools > \"Ask before coding agents run shell commands\") makes harnesses with a permission mechanism ask before every shell command while read-only tools stay allowed. Saving the setting re-syncs harness configs; see the mapping below for what each harness gets.",
         "",
         "## Optional MCP Metatools",
         "",
@@ -942,7 +1114,13 @@ def _load_assets(src_dir: Path) -> list[dict[str, Any]]:
     return assets
 
 
-def _render_opencode(workspace: Path, agents_md: str, agents: list[dict[str, Any]], skills: list[dict[str, Any]]) -> None:
+def _render_opencode(
+    workspace: Path,
+    agents_md: str,
+    agents: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    approval: CommandApproval,
+) -> None:
     opencode_dir = workspace / ".opencode"
     prompts_dir = opencode_dir / "agent-prompts"
     skills_dir = opencode_dir / "skills"
@@ -977,9 +1155,16 @@ def _render_opencode(workspace: Path, agents_md: str, agents: list[dict[str, Any
             for skill in skills
         },
         "mcp": _opencode_mcp(workspace),
-        "permission": _opencode_permissions(),
+        "permission": _opencode_permissions(approval.enabled),
     }
-    _merge_json_file(workspace / "opencode.json", defaults)
+    _merge_approval_json_file(
+        workspace / "opencode.json",
+        defaults,
+        {"permission": _opencode_permissions(True)},
+        {"permission": _opencode_permissions(False)},
+        enabled=approval.enabled,
+        was_enabled=approval.was_enabled("opencode"),
+    )
     prune_stale_mcp_entries(workspace / "opencode.json", "mcp")
     _write_managed_text(workspace / "opencode" / "AGENTS.md", agents_md)
 
@@ -1143,20 +1328,29 @@ def _opencode_mcp(workspace: Path) -> dict[str, Any]:
     return config
 
 
-def _opencode_permissions() -> dict[str, Any]:
+def _opencode_permissions(command_approval: bool = True) -> dict[str, Any]:
+    """OpenCode ``permission`` block.
+
+    Shell access is deny-by-default with a LoomAI allow-list. With command
+    approval on, every allow-listed pattern becomes ``ask`` (OpenCode's
+    granular ``permission.bash`` pattern map accepts allow/ask/deny), so the
+    user confirms each command; everything else stays denied. Non-shell tools
+    OpenCode allows by default (read, grep, glob, list) are untouched.
+    """
+    allowed = "ask" if command_approval else "allow"
     return {
         "bash": {
             "*": "deny",
-            "loomai *": "allow",
-            "curl http://localhost:8000/*": "allow",
-            "curl -s http://localhost:8000/*": "allow",
-            "curl -s -X * http://localhost:8000/*": "allow",
-            "mkdir -p /home/fabric/work/my_artifacts/*": "allow",
-            "tee /home/fabric/work/my_artifacts/*": "allow",
-            "cat /home/fabric/work/my_artifacts/*": "allow",
-            "find /home/fabric/work/my_artifacts/*": "allow",
-            "chmod * /home/fabric/work/my_artifacts/*": "allow",
-            "python3 -m json.tool": "allow",
+            "loomai *": allowed,
+            "curl http://localhost:8000/*": allowed,
+            "curl -s http://localhost:8000/*": allowed,
+            "curl -s -X * http://localhost:8000/*": allowed,
+            "mkdir -p /home/fabric/work/my_artifacts/*": allowed,
+            "tee /home/fabric/work/my_artifacts/*": allowed,
+            "cat /home/fabric/work/my_artifacts/*": allowed,
+            "find /home/fabric/work/my_artifacts/*": allowed,
+            "chmod * /home/fabric/work/my_artifacts/*": allowed,
+            "python3 -m json.tool": allowed,
         },
         "edit": "deny",
         "webfetch": "deny",
@@ -1218,6 +1412,7 @@ def _render_goose(
     agents_md: str,
     agents: list[dict[str, Any]],
     skills: list[dict[str, Any]],
+    approval: CommandApproval,
 ) -> None:
     goose_dir = workspace / ".config" / "goose"
     goose_dir.mkdir(parents=True, exist_ok=True)
@@ -1260,19 +1455,59 @@ def _render_goose(
 #   OPENAI_BASE_URL=<provider /v1 URL>
 #   OPENAI_API_KEY=<matching API key>
 """ + _simple_yaml(config_payload)
-    _write_if_missing(goose_dir / "config.yaml", config)
-    _write_if_missing(home / ".config" / "goose" / "config.yaml", config)
+    for path in (goose_dir / "config.yaml", home / ".config" / "goose" / "config.yaml"):
+        _write_if_missing(path, config)
+        _reconcile_goose_mode(path, enabled=approval.enabled, was_enabled=approval.was_enabled("goose"))
 
 
-def _render_pi(workspace: Path, home: Path, agents_md: str, skills: list[dict[str, Any]]) -> None:
+GOOSE_GENERATED_HEADER = "# LoomAI generated Goose defaults."
+_GOOSE_MODE_RE = re.compile(r"^GOOSE_MODE:[ \t]*[\"']?([A-Za-z_]*)[\"']?[ \t]*$", re.MULTILINE)
+
+
+def _reconcile_goose_mode(path: Path, *, enabled: bool, was_enabled: bool) -> None:
+    """Set or clear the top-level ``GOOSE_MODE`` key in a Goose config.yaml.
+
+    ``smart_approve`` asks before tools Goose classifies as risky (shell,
+    writes) and auto-approves read-only ones. With approval off LoomAI writes
+    no ``GOOSE_MODE`` (Goose's own default applies). Only LoomAI-generated
+    files (with ``GOOSE_GENERATED_HEADER``) are touched; a user-owned
+    config.yaml is never modified. An explicit mode the user
+    chose (``goose configure`` or ``/mode``) is never overwritten; the line is
+    removed again only if it still holds the value LoomAI added.
+    """
+    text = _read_text(path)
+    if not text or GOOSE_GENERATED_HEADER not in text:
+        return  # user-owned config.yaml: never modified (existing sync contract)
+    match = _GOOSE_MODE_RE.search(text)
+    if enabled:
+        if match:
+            return
+        new_text = text.rstrip("\n") + f"\nGOOSE_MODE: {GOOSE_APPROVAL_MODE}\n"
+    else:
+        if not (was_enabled and match and match.group(1) == GOOSE_APPROVAL_MODE):
+            return
+        new_text = text[: match.start()] + text[match.end():].lstrip("\n")
+        new_text = new_text.rstrip("\n") + "\n"
+    path.write_text(new_text, encoding="utf-8")
+
+
+def _render_pi(
+    workspace: Path,
+    home: Path,
+    agents_md: str,
+    skills: list[dict[str, Any]],
+    approval: CommandApproval,
+) -> None:
     pi_dir = workspace / "pi"
     agent_dir = pi_dir / "agent"
     home_agent_dir = home / ".pi" / "agent"
 
     _write_managed_text(pi_dir / "AGENTS.md", agents_md)
-    _merge_json_file(workspace / ".pi" / "extensions" / "pi-permission-system" / "config.json", _pi_permission_config())
-    _render_pi_agent_profile(agent_dir, workspace, skills)
-    _render_pi_agent_profile(home_agent_dir, workspace, skills, session_dir=home_agent_dir / "sessions")
+    _merge_pi_permission_config(
+        workspace / ".pi" / "extensions" / "pi-permission-system" / "config.json", approval
+    )
+    _render_pi_agent_profile(agent_dir, workspace, skills, approval)
+    _render_pi_agent_profile(home_agent_dir, workspace, skills, approval, session_dir=home_agent_dir / "sessions")
     _write_managed_text(pi_dir / "README.md", _pi_readme())
     _write_managed_executable(pi_dir / "pi-fabric", _pi_launcher())
     _write_managed_executable(home / ".local" / "bin" / "pi-fabric", _pi_path_launcher())
@@ -1282,6 +1517,7 @@ def _render_pi_agent_profile(
     agent_dir: Path,
     workspace: Path,
     skills: list[dict[str, Any]],
+    approval: CommandApproval,
     *,
     session_dir: Path | None = None,
 ) -> None:
@@ -1298,7 +1534,7 @@ def _render_pi_agent_profile(
     _merge_json_file(agent_dir / "mcp.json", _pi_mcp_config())
     _merge_json_file(agent_dir / "lsp.json", _pi_lsp_config())
     _merge_json_file(agent_dir / "web-search.json", _pi_web_access_config())
-    _merge_json_file(extensions_dir / "pi-permission-system" / "config.json", _pi_permission_config())
+    _merge_pi_permission_config(extensions_dir / "pi-permission-system" / "config.json", approval)
     _write_managed_code(extensions_dir / "loomai-surface-guard.ts", _pi_surface_guard_extension())
     _copy_pi_installed_extensions(agent_dir)
 
@@ -1454,7 +1690,25 @@ def _ensure_pi_settings_stack(path: Path) -> None:
     path.write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def _pi_permission_config() -> dict[str, Any]:
+def _merge_pi_permission_config(path: Path, approval: CommandApproval) -> None:
+    _merge_approval_json_file(
+        path,
+        _pi_permission_config(approval.enabled),
+        _pi_permission_config(True),
+        _pi_permission_config(False),
+        enabled=approval.enabled,
+        was_enabled=approval.was_enabled("pi"),
+    )
+
+
+def _pi_permission_config(command_approval: bool = True) -> dict[str, Any]:
+    """pi-permission-system policy.
+
+    With command approval on, the bash catch-all is ``ask`` so every shell
+    command is confirmed; the destructive ``ask`` rules, read/write/edit, and
+    the ``loomai_harness_*`` MCP tools (delete still ``ask``) are the same in
+    both modes.
+    """
     return {
         "permission": {
             "*": "allow",
@@ -1464,7 +1718,7 @@ def _pi_permission_config() -> dict[str, Any]:
             "loomai_harness_*": "allow",
             "loomai_harness_delete_*": "ask",
             "bash": {
-                "*": "allow",
+                "*": "ask" if command_approval else "allow",
                 "rm -rf *": "ask",
                 "rm -r *": "ask",
                 "sudo rm *": "ask",
@@ -1612,10 +1866,13 @@ Pinned Pi extension stack installed by the Settings install button:
 The Pi permission-system extension does not read `settings.json.permission`.
 LoomAI writes its real config to `agent/extensions/pi-permission-system/config.json`
 and to the project-level `.pi/extensions/pi-permission-system/config.json`.
-The interactive default allows read/write/edit/bash/MCP tools, including
+The interactive default allows read/write/edit/MCP tools, including
 `loomai_harness_*`, and asks on destructive deletes, force-pushes, `~/.ssh/*`,
-and `*.env` paths. For fully headless benchmark runs where prompts are not
-acceptable, replace that real config with:
+and `*.env` paths. While `ai.harness_command_approval` is on (the default;
+Configure > AI Tools > "Ask before coding agents run shell commands") the bash
+catch-all is `ask`, so every shell command needs confirmation; turning it off
+restores `"bash": {"*": "allow", ...}`. For fully headless benchmark runs
+where prompts are not acceptable, replace that real config with:
 
 ```json
 {"yoloMode": true, "permission": {"*": "allow"}}
@@ -1720,7 +1977,31 @@ exec "$TARGET" "$@"
 """
 
 
-def _render_codex(workspace: Path, home: Path, agents_md: str, agents: list[dict[str, Any]], skills: list[dict[str, Any]]) -> None:
+def codex_approval_toml_lines(command_approval: bool | None = None) -> list[str]:
+    """Top-level Codex ``config.toml`` lines for the command-approval setting.
+
+    ``approval_policy = "untrusted"`` makes Codex ask before any command
+    outside its built-in set of known read-only commands. With approval off
+    nothing is written and Codex's own default applies, as before.
+    """
+    if command_approval is None:
+        command_approval = _command_approval_enabled()
+    if not command_approval:
+        return []
+    return [
+        "# Ask before shell commands (ai.harness_command_approval in LoomAI Configure).",
+        f'approval_policy = "{CODEX_APPROVAL_POLICY}"',
+    ]
+
+
+def _render_codex(
+    workspace: Path,
+    home: Path,
+    agents_md: str,
+    agents: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    approval: CommandApproval,
+) -> None:
     _write_managed_text(workspace / "codex" / "AGENTS.md", agents_md)
     codex_dir = home / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
@@ -1731,6 +2012,7 @@ def _render_codex(workspace: Path, home: Path, agents_md: str, agents: list[dict
         'model = "gpt-5.5"',
         'model_provider = "ai-renci"',
         'model_reasoning_effort = "medium"',
+        *codex_approval_toml_lines(approval.enabled),
         "",
     ]
     for provider_id, provider in _provider_catalog().items():
@@ -1762,11 +2044,21 @@ def _render_claude(
     agents_md: str,
     agents: list[dict[str, Any]],
     skills: list[dict[str, Any]],
+    approval: CommandApproval,
+    *,
+    shared_root: Path = DEFAULT_SHARED_ROOT,
 ) -> None:
     _write_managed_text(workspace / "CLAUDE.md", agents_md)
     claude_dir = home / ".claude"
     claude_dir.mkdir(parents=True, exist_ok=True)
     _write_managed_text(claude_dir / "CLAUDE.md", agents_md)
+    if _may_manage_claude_settings(home):
+        _reconcile_claude_settings(
+            claude_dir / "settings.json",
+            _claude_settings_template(shared_root),
+            enabled=approval.enabled,
+            was_enabled=approval.was_enabled("claude"),
+        )
     _merge_json_file(
         workspace / ".mcp.json", {"mcpServers": claude_mcp_servers(workspace)}
     )
@@ -1775,6 +2067,125 @@ def _render_claude(
         _write_if_missing(workspace / ".claude" / "commands" / f"{skill['id']}.md", skill["body"])
     for agent in agents:
         _write_if_missing(workspace / ".claude" / "agents" / f"{agent['id']}.md", agent["text"])
+
+
+def _may_manage_claude_settings(home: Path) -> bool:
+    """Never rewrite a developer's real ``~/.claude/settings.json``.
+
+    Inside the container (``manage_home_ai_paths()``) the process HOME is the
+    container user's; a rendered temp/test home is always fine.
+    """
+    try:
+        is_process_home = Path(home).resolve() == Path(os.path.expanduser("~")).resolve()
+    except OSError:
+        is_process_home = True
+    if not is_process_home:
+        return True
+    try:
+        from app.settings_manager import manage_home_ai_paths
+    except Exception:
+        return False
+    return manage_home_ai_paths()
+
+
+def _claude_settings_template(shared_root: Path = DEFAULT_SHARED_ROOT) -> dict[str, Any]:
+    """The image's seeded ``~/.claude/settings.json`` (ai-tools/claude-code)."""
+    for candidate in (
+        Path(shared_root).parent / "claude-code" / "settings.json",
+        DEFAULT_SHARED_ROOT.parent / "claude-code" / "settings.json",
+    ):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict):
+            return data
+    return {}
+
+
+def claude_approval_ask_rules(template: dict[str, Any]) -> list[str]:
+    """``permissions.ask`` rules LoomAI owns while command approval is on.
+
+    The seeded settings.json pre-approves a broad Bash allow-list (git, rm,
+    curl, python, ...). Claude Code evaluates deny, then ask, then allow, so
+    an ``ask`` rule for each non-read-only seeded entry makes those commands
+    prompt again without deleting the allow-list. Commands that were never
+    allow-listed already prompt by default. Allow rules the user added for
+    other commands keep working.
+    """
+    allow = (template.get("permissions") or {}).get("allow") or []
+    rules: list[str] = []
+    for rule in allow:
+        if not isinstance(rule, str):
+            continue
+        match = re.fullmatch(r"Bash\(([^:()]+)(?::\*)?\)", rule)
+        if match and match.group(1).strip() not in CLAUDE_READ_ONLY_BASH and rule not in rules:
+            rules.append(rule)
+    return rules
+
+
+def _reconcile_claude_settings(
+    path: Path, template: dict[str, Any], *, enabled: bool, was_enabled: bool
+) -> None:
+    """Seed ``~/.claude/settings.json`` if missing and apply the approval rules.
+
+    Only the ``permissions.ask`` entries from ``claude_approval_ask_rules``
+    are LoomAI-owned: they are added while approval is on and removed again
+    when it is turned off (only if LoomAI added them, i.e. the last sync ran
+    with approval on). Everything else in the file is user-owned.
+    """
+    if path.is_file():
+        try:
+            config = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return  # unparsable user file: leave it for the user to fix
+        created = False
+    else:
+        config = deepcopy(template)
+        created = True
+    if not isinstance(config, dict):
+        return
+    owned = claude_approval_ask_rules(template)
+    changed = created
+    if owned and (enabled or was_enabled):
+        permissions = config.setdefault("permissions", {}) if enabled else config.get("permissions")
+        ask = permissions.get("ask", []) if isinstance(permissions, dict) else None
+        if isinstance(ask, list):
+            if enabled:
+                missing = [rule for rule in owned if rule not in ask]
+                if missing:
+                    permissions["ask"] = [*ask, *missing]
+                    changed = True
+            else:
+                kept = [rule for rule in ask if rule not in owned]
+                if len(kept) != len(ask):
+                    if kept:
+                        permissions["ask"] = kept
+                    else:
+                        permissions.pop("ask", None)
+                    changed = True
+    if changed:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def sync_claude_command_approval(
+    workspace: Path | str = DEFAULT_WORKSPACE,
+    home: Path | str = DEFAULT_HOME,
+    shared_root: Path | str = DEFAULT_SHARED_ROOT,
+) -> None:
+    """Re-apply the Claude Code approval rules (e.g. after restoring a backup)."""
+    workspace = Path(workspace)
+    if not _may_manage_claude_settings(Path(home)):
+        return
+    approval = CommandApproval.load(workspace)
+    _reconcile_claude_settings(
+        Path(home) / ".claude" / "settings.json",
+        _claude_settings_template(Path(shared_root)),
+        enabled=approval.enabled,
+        was_enabled=approval.was_enabled("claude"),
+    )
+    approval.save(workspace, ["claude"])
 
 
 def claude_mcp_servers(workspace: Path) -> dict[str, Any]:
@@ -1852,6 +2263,21 @@ Source root: `/app/ai-tools/shared`
   server through that adapter with `PYTHONPATH=/app`, direct tools, eager
   lifecycle, and one-hour request timeouts. The ai-renci gpt-5.5 entry uses
   the Responses API path.
+- Command approval (`ai.harness_command_approval`, default on; Configure >
+  AI Tools > "Ask before coding agents run shell commands") makes harnesses
+  ask before shell commands: OpenCode turns its `permission.bash` allow-list
+  into `ask` (everything else stays `deny`); Pi sets the pi-permission-system
+  bash catch-all to `ask`; Claude Code gets `permissions.ask` rules in
+  `~/.claude/settings.json` for every non-read-only Bash entry of the seeded
+  allow-list; Codex gets `approval_policy = "untrusted"` in a LoomAI-managed
+  `~/.codex/config.toml`; Goose gets `GOOSE_MODE: smart_approve` unless the
+  user chose a mode. Aider and Crush already confirm each shell command by
+  default, so nothing is written for them. Destructive `ask` rules and
+  `loomai_harness_delete_*` stay `ask` in both modes. Turning the setting off
+  restores the previous values only where they still hold what LoomAI wrote
+  (state in `.loomai/harness-defaults/command-approval.json`); hand-edited
+  values and narrower user rules are preserved. Saving the setting re-syncs
+  all harness configs.
 - Run `loomai tools sync` (alias: `loomai ai tools sync`) to regenerate these
   LoomAI-managed defaults without rebuilding or restarting the container.
 - Settings > AI Tools > Harnesses shows status for OpenCode, Goose, Pi, Aider,

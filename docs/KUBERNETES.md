@@ -203,9 +203,9 @@ singleuser:
     capacity: 2Gi    # AI tools disabled in hub mode; 2Gi sufficient for user data
 
 cull:
-  timeout: 28800     # 8 hours idle → stop pod
-  every: 600         # Check every 10 minutes
-  maxAge: 86400      # 24 hour max lifetime
+  timeout: 7200      # 2 hours without activity → stop pod
+  every: 120         # Check every 2 minutes
+  maxAge: 86400      # After 24 hours, stop at the next lull (never while in use)
 
 scheduling:
   imagePuller:
@@ -336,6 +336,52 @@ singleuser:
 
 **Storage sizing**: The persistent volume stores user data, FABRIC credentials, and notebooks. AI tools are disabled in hub mode, so 2Gi is sufficient. For standalone Docker with all AI tools enabled, ≥5Gi is recommended.
 
+### Secrets at rest (`secrets.atRest`)
+
+Off by default. When enabled, the secret fields of each user's
+`.loomai/settings.json` (LLM API keys, custom provider keys, the Langfuse
+secret key, Chameleon and SPHERE credentials) are written encrypted
+(`enc:v1:` prefix, Fernet with a key derived from the master secret) instead of
+in plaintext. The master secret comes from a Kubernetes Secret you create; the
+hub adds a `secretKeyRef` for `LOOMAI_SECRET_KEY` to every user pod, so the
+value is never stored on the user PVC, in the hub ConfigMap, or in the pod spec.
+
+```bash
+# Once, in the release namespace (keep a copy somewhere safe):
+kubectl -n <namespace> create secret generic loomai-secret-at-rest \
+  --from-literal=LOOMAI_SECRET_KEY="$(openssl rand -base64 48)"
+```
+
+```yaml
+secrets:
+  atRest:
+    enabled: true
+    existingSecret: loomai-secret-at-rest
+    key: LOOMAI_SECRET_KEY   # default
+```
+
+User pods pick it up on their next spawn. Existing plaintext values keep
+working and are encrypted the next time that user's settings are saved. The
+Secret reference is not optional: if the Secret is missing, user pods fail with
+`CreateContainerConfigError` rather than start without the key.
+
+**Do not lose or change the value.** The same secret serves every user. If it
+is lost or changed, encrypted values read as empty (an error is logged once, the
+pod still starts) and users must re-enter their keys. The stored ciphertext is
+kept, so restoring the original value brings the keys back. There is no
+rotation support yet.
+
+**What it protects and what it does not.** It protects against a leak of the
+volume on its own: a PVC snapshot, a backup, a copied archive, another pod that
+mounts the same storage. It does not protect against code running inside the
+user's container (the backend, terminals, AI harnesses), because that process has
+`LOOMAI_SECRET_KEY` in its environment and holds the decrypted values in memory
+by design. It covers `settings.json` only: other files on the volume still hold
+credentials in plaintext, notably `fabric_config/fabric_rc` (exports the LLM API
+keys for FABlib and shells), `fabric_config/id_token.json`, the bastion and slice
+SSH keys, and harness configs that embed keys (for example Crush's
+`.crush.json` and the Jupyter AI config).
+
 ### Proxy (`proxy`)
 
 ```yaml
@@ -364,10 +410,32 @@ When HTTPS is enabled, the LoadBalancer service exposes only port 443. When disa
 ```yaml
 cull:
   enabled: true
-  timeout: 28800    # 8 hours idle → stop pod
-  every: 600        # Check every 10 minutes
-  maxAge: 86400     # 24 hour max lifetime
+  timeout: 7200         # 2 h without activity → stop pod
+  every: 120            # check interval; a stop can be this late after its deadline
+  maxAge: 86400         # after 24 h, stop at the next lull; never while in use
+  maxAgeIdleGrace: 900  # 15 min without activity counts as a lull
+  busyMax: 43200        # a running job counts as activity for at most 12 h past the last user activity
+  legacyTimeout: 28800  # fixed 8 h lifetime for sessions on an image that predates activity reporting
 ```
+
+A session counts as in use from two signals (`hub/app/culler/policy.py`):
+
+- **User activity.** The page reports real interaction (pointer, keyboard) to
+  `POST /hub/api/activity` every few minutes. Background polling from an open
+  tab is not reported, so an unattended tab goes idle.
+- **Running jobs.** The pod reports a running weave, slice submit or assistant
+  job to `POST /hub/api/activity/busy` (authenticated with
+  `LOOMAI_HUB_ACTIVITY_TOKEN`, injected at spawn), so a job survives a closed
+  tab, up to `busyMax`.
+
+The page reads `GET /hub/api/session` and shows a countdown for the last ten
+minutes before a stop, with a "Keep working" button; any activity also keeps
+the session.
+
+**Upgrading:** a session that has never reported activity is running an image
+from before this feature. It keeps the old fixed `legacyTimeout` since start,
+so a hub upgrade does not cut active users off at the new, shorter timeout.
+The hub must have a fixed `COOKIE_SECRET`: the pod token is signed with it.
 
 ### Pre-upgrade cull (`hub.cullOnUpgrade`)
 
@@ -763,3 +831,7 @@ helm/loomai/                      # Helm chart
     ├── singleuser/               # User pod policies
     └── scheduling/               # Image puller, priority classes
 ```
+
+## Observability
+
+Set `observability.enabled: true` to deploy an OpenTelemetry Collector in the release namespace; singleuser backends export OTLP to it and the collector enforces the attribute allowlist before forwarding traces to `observability.collector.tracesBackend`. See [`OBSERVABILITY.md`](OBSERVABILITY.md).

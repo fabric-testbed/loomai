@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth.cilogon import exchange_code, get_authorize_url, get_userinfo
-from app.auth.fabric_auth import FabricAPIError, check_fabric_role
+from app.auth.fabric_auth import FabricAPIError, check_fabric_role, split_inactive_projects
 from app.auth.session import COOKIE_NAME, create_session_cookie, get_current_user
 from app.config import settings
 from app.db.models import Server, TokenStore, User
@@ -195,12 +195,22 @@ async def oauth_callback(
     if not isinstance(bastion_login, str):
         bastion_login = ""
 
-    # Step 5a: Pick the first provisionable project from roles
+    # Step 5a: Pick the first provisionable project from roles.
+    # Roles outlive projects, so drop the ones the Core API reports inactive:
+    # no token can be issued for those.
+    projects, inactive_projects = await split_inactive_projects(projects)
+    if not projects:
+        logger.warning("User %s has no active project to select", username)
     project_id = ""
     if projects:
-        project_id = projects[0]["uuid"]
+        # Prefer one confirmed active over one whose status lookup failed.
+        selected = next((p for p in projects if p.get("active")), projects[0])
+        project_id = selected["uuid"]
         logger.info("Auto-selected project %s (%s) for user %s",
-                    projects[0]["name"], project_id, username)
+                    selected["name"], project_id, username)
+    # What the pod is told: the usable projects, plus the inactive ones marked
+    # as such so it can replace a saved project that has since expired.
+    projects_json = json.dumps(projects + inactive_projects) if (projects or inactive_projects) else None
 
     # Step 6: Create or update user in DB
     stmt = select(User).where(User.sub == sub)
@@ -242,7 +252,7 @@ async def oauth_callback(
             id_token=id_token,
             refresh_token=refresh_token,
             project_id=project_id or None,
-            projects_json=json.dumps(projects) if projects else None,
+            projects_json=projects_json,
         )
         db.add(token_store)
     else:
@@ -261,7 +271,7 @@ async def oauth_callback(
             token_store.project_id = project_id or None
         elif project_id and not token_store.project_id:
             token_store.project_id = project_id
-        token_store.projects_json = json.dumps(projects) if projects else None
+        token_store.projects_json = projects_json
         token_store.updated_at = datetime.datetime.utcnow()
 
     await db.commit()

@@ -259,6 +259,18 @@ def get_run_output(run_id: str, offset: int = 0) -> tuple[str, int]:
     return data, size
 
 
+def get_run_log_tail(run_id: str, max_bytes: int = 65536) -> str:
+    """The last ``max_bytes`` of a run's log (for failure explanations)."""
+    meta = get_run(run_id)
+    log_path = (meta or {}).get("log_path") or os.path.join(_run_dir(run_id), "output.log")
+    if not os.path.isfile(log_path):
+        return ""
+    size = os.path.getsize(log_path)
+    with open(log_path, "r", errors="replace") as f:
+        f.seek(max(0, size - max_bytes))
+        return f.read()
+
+
 def stop_run(run_id: str) -> bool:
     """Stop a running process with graceful shutdown.
 

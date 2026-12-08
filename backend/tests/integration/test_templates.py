@@ -68,6 +68,57 @@ class TestSaveTemplate:
         assert isinstance(data["args"], list)
         assert data["args"][0]["name"] == "SLICE_NAME"
 
+    def test_save_template_writes_a_notebook_that_recreates_the_slice(self, client, storage_dir):
+        import json as _json
+
+        resp = self._create_and_save(client, "Notebook Test")
+        body = resp.json()
+        assert body["notebook"] == "Notebook_Test.ipynb"
+        tmpl_dir = storage_dir / "my_artifacts" / body["dir_name"]
+        nb = _json.loads((tmpl_dir / body["notebook"]).read_text())
+
+        assert nb["nbformat"] == 4
+        code = "\n".join(
+            "".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"
+        )
+        # Re-creates from the same topology file the weave uses.
+        assert (tmpl_dir / "slice_topology.graphml").exists()
+        assert "slice_topology.graphml" in code
+        assert "fablib.new_slice(name=slice_name)" in code
+        assert "slice.load(topology_file)" in code
+        assert "slice.submit()" in code
+        # Every code cell is valid Python, and nothing destructive runs by default.
+        for cell in nb["cells"]:
+            if cell["cell_type"] == "code":
+                compile("".join(cell["source"]), "<cell>", "exec")
+        assert "\nslice.delete()" not in code
+        # The notebook names the source slice, not an internal id.
+        text = "".join("".join(c["source"]) for c in nb["cells"])
+        assert "tmpl-source" in text
+        # dir_name / notebook are response-only, not weave metadata.
+        weave = _json.loads((tmpl_dir / "weave.json").read_text())
+        assert "dir_name" not in weave and "notebook" not in weave
+
+    def test_assistant_save_tool_saves_the_weave_and_reports_the_notebook(self, client, storage_dir):
+        """The chat tool passed an unknown field and failed on every call."""
+        import asyncio
+        import json as _json
+        from app.routes import ai_chat
+
+        sid = client.post("/api/slices?name=tool-source").json()["id"]
+        client.post(f"/api/slices/{sid}/nodes", json={"name": "n1", "site": "RENC"})
+
+        raw = asyncio.run(ai_chat.execute_tool(
+            "save_as_template",
+            {"slice_name": "tool-source", "template_name": "Tool_Weave", "description": "from chat"},
+        ))
+        out = _json.loads(raw)
+
+        assert out.get("status") == "saved", out
+        assert out["path"] == "my_artifacts/Tool_Weave"
+        assert out["notebook"] == "my_artifacts/Tool_Weave/Tool_Weave.ipynb"
+        assert (storage_dir / "my_artifacts" / "Tool_Weave" / "weave.json").exists()
+
     def test_saved_template_appears_in_list(self, client, storage_dir):
         # Create template directory manually with weave.json marker
         tmpl_dir = storage_dir / "my_artifacts" / "Test_Tmpl"

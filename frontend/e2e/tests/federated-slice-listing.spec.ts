@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { acceptAppDialog } from '../helpers/gui-helpers';
+import { acceptAppDialog, openTitleView } from '../helpers/gui-helpers';
 
 const FEDERATED_SLICE = {
   id: 'fed-regression-draft',
@@ -252,8 +252,7 @@ test.describe('Federated Slice listing', () => {
     });
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"]').click();
-    await page.locator('.title-pill-option', { hasText: 'Federated Slice' }).click();
+    await openTitleView(page, 'Federated slices');
 
     await expect(page.locator('.composite-bar')).toBeVisible();
 

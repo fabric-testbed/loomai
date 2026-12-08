@@ -1,0 +1,90 @@
+# OpenTelemetry Collector configuration for LoomAI (dev compose and the hub chart).
+#
+# The collector is where the privacy allowlist is enforced: every span, metric
+# and log attribute that is not matched below is dropped before export, so a
+# future code change cannot leak content into telemetry by accident.
+# Design: outputs/architecture-brainstorming/spec/10-observability.md (local).
+#
+# Image: otel/opentelemetry-collector-contrib (needs the transform processor).
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 75
+    spike_limit_percentage: 15
+
+  # Privacy allowlist. Keep only operational attributes; strip query strings.
+  transform/allowlist:
+    error_mode: ignore
+    trace_statements:
+      - context: resource
+        statements:
+          - keep_matching_keys(attributes, "^(service\\.|deployment\\.|loomai\\.version|telemetry\\.sdk\\.)")
+      - context: span
+        statements:
+          - replace_pattern(attributes["url.full"], "\\?.*$", "")
+          - keep_matching_keys(attributes, "^(loomai\\.(session_id|user_id|mode|level|plan_digest|policy_bundle|op_id|actor\\.kind|harness\\.name|route\\.(tier|operator|fallback)|tool\\.name|effects|x_target|gate\\.(decision|rule)|approval_id|approval\\.(kind|outcome)|resource\\.slice_id|result\\.(status|bytes|truncated|raw_hash)|llm\\.(streaming|retries|outcome|reasoning_tokens|cached_input_tokens)|turn\\.outcome|fablib\\.op|intent\\.(name|confidence)|onboarding\\.(milestone|cohort)|eval_run_id|run_id)|gen_ai\\.(system|operation\\.name|request\\.model|response\\.model|usage\\.(input|output)_tokens)|http\\.(request\\.method|response\\.status_code|route)|server\\.(address|port)|url\\.(scheme|path)|network\\.protocol\\.version|error\\.type)$")
+      - context: spanevent
+        statements:
+          - keep_matching_keys(attributes, "^(to_tier|tier_raised|exception\\.type)$")
+    metric_statements:
+      - context: datapoint
+        statements:
+          - keep_matching_keys(attributes, "^(tool|op|actor|status|tier|operator|model|direction|outcome|from_tier|to_tier|tier_raised|window|state|version|rating|agent|tag|reason|intent|milestone|cohort|http\\.(request\\.method|response\\.status_code|route))$")
+
+  batch:
+    timeout: 5s
+    send_batch_size: 512
+
+connectors:
+  # Derive request/duration metrics from spans so dashboards do not depend on
+  # the SDK's own instruments alone.
+  spanmetrics:
+    histogram:
+      explicit:
+        buckets: [50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s, 10s, 30s, 60s, 120s, 300s]
+    dimensions:
+      - name: loomai.route.tier
+      - name: loomai.tool.name
+      - name: loomai.actor.kind
+      - name: gen_ai.request.model
+    metrics_flush_interval: 15s
+
+exporters:
+  # Local development: print a one-line summary per batch.
+  debug:
+    verbosity: basic
+  # Traces to Jaeger (compose) or Tempo (hub); both accept OTLP.
+  otlphttp/traces:
+    endpoint: ${env:OTEL_TRACES_BACKEND:-http://jaeger:4318}
+    tls:
+      insecure: true
+  # Metrics scraped by Prometheus from the collector.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    resource_to_telemetry_conversion:
+      enabled: true
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/allowlist, batch]
+      exporters: [otlphttp/traces, spanmetrics, debug]
+    metrics:
+      receivers: [otlp, spanmetrics]
+      processors: [memory_limiter, transform/allowlist, batch]
+      exporters: [prometheus]

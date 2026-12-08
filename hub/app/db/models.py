@@ -49,6 +49,11 @@ class Server(Base):
     state = Column(String(32), default="stopped")  # pending | ready | stopping | stopped
     started_at = Column(DateTime, nullable=True)
     last_activity = Column(DateTime, nullable=True)
+    # Last time the pod reported a running job (see app/culler/policy.py).
+    last_busy = Column(DateTime, nullable=True)
+    # True once the page or the pod has reported activity since this server
+    # started: the image supports activity reporting. Reset at spawn.
+    activity_reported = Column(Boolean, nullable=True, default=False)
     pod_name = Column(String(255), nullable=True)
 
     user = relationship("User", back_populates="servers")

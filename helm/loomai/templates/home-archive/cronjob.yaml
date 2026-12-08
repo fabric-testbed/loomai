@@ -1,0 +1,100 @@
+{{- $ha := include "loomai.homeArchive" . | fromYaml }}
+{{- if and $ha.enabled $ha.cronJob.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "loomai.fullname" . }}-home-archiver
+  labels:
+    {{- include "loomai.labels" . | nindent 4 }}
+    app.kubernetes.io/component: home-archive
+spec:
+  schedule: {{ $ha.cronJob.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            {{- include "loomai.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: home-archive
+        spec:
+          serviceAccountName: {{ $ha.serviceAccount.name }}
+          restartPolicy: Never
+          containers:
+            - name: archiver
+              image: "{{ $ha.image.name }}:{{ $ha.image.tag }}"
+              imagePullPolicy: {{ $ha.image.pullPolicy }}
+              args:
+                - archive
+                - --hub
+                - loomai
+                {{- if $ha.cronJob.dryRun }}
+                - --dry-run
+                {{- end }}
+                {{- if $ha.cronJob.limit }}
+                - --limit
+                - {{ $ha.cronJob.limit | quote }}
+                {{- end }}
+              env:
+                - name: ARCHIVE_BUCKET
+                  value: {{ $ha.bucket | quote }}
+                - name: NAMESPACE
+                  value: {{ .Release.Namespace | quote }}
+                - name: HUB_API_URL
+                  value: "http://{{ include "loomai.hub.fullname" . }}:8081"
+                - name: HUB_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "loomai.hub.fullname" . }}-secret
+                      key: ARCHIVER_API_TOKEN
+                - name: IDLE_DAYS
+                  value: {{ $ha.idleDays | quote }}
+                - name: ARCHIVER_IMAGE
+                  value: "{{ $ha.image.name }}:{{ $ha.image.tag }}"
+                - name: ARCHIVER_SERVICE_ACCOUNT
+                  value: {{ $ha.serviceAccount.name | quote }}
+                - name: GCP_KEY_SECRET
+                  value: {{ $ha.keySecret | quote }}
+                - name: GOOGLE_APPLICATION_CREDENTIALS
+                  value: /var/run/secrets/home-archiver/key.json
+                # Email notices (off unless the SMTP Secret exists).
+                - name: WARN_DAYS
+                  value: {{ $ha.notify.warnDays | quote }}
+                - name: MAX_WARNINGS
+                  value: {{ $ha.notify.maxWarnings | quote }}
+                - name: HUB_URL
+                  value: {{ $ha.notify.hubUrl | quote }}
+                - name: FABRIC_CORE_API_HOST
+                  value: {{ .Values.auth.fabricCoreAPI.host | quote }}
+                - name: FABRIC_CORE_API_BEARER_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "loomai.hub.fullname" . }}-secret
+                      key: FABRIC_CORE_API_BEARER_TOKEN
+                {{- range $env, $key := dict "SMTP_HOST" "host" "SMTP_PORT" "port" "SMTP_USERNAME" "username" "SMTP_PASSWORD" "password" "MAIL_FROM" "from" "MAIL_REPLY_TO" "reply_to" }}
+                - name: {{ $env }}
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $ha.notify.smtpSecret | quote }}
+                      key: {{ $key }}
+                      optional: true
+                {{- end }}
+              volumeMounts:
+                - name: gcp-key
+                  mountPath: /var/run/secrets/home-archiver
+                  readOnly: true
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+          volumes:
+            - name: gcp-key
+              secret:
+                secretName: {{ $ha.keySecret | quote }}
+{{- end }}

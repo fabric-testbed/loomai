@@ -22,11 +22,10 @@ test.describe('Landing Page', () => {
       await expect(page.locator('.fabric-bar')).toBeVisible({ timeout: 5000 });
     });
 
-    test('navigate via View pill in title bar', async ({ page }) => {
-      const viewPill = page.locator('[data-help-id="titlebar.view"]');
-      if (!await viewPill.isVisible({ timeout: 3000 })) { test.skip(); return; }
-      await viewPill.click();
-      await page.locator('.title-pill-option', { hasText: 'FABRIC' }).click();
+    test('navigate via the FABRIC tab in the title bar', async ({ page }) => {
+      const fabricTab = page.getByTestId('titlebar-tab-infrastructure');
+      if (!await fabricTab.isVisible({ timeout: 3000 })) { test.skip(); return; }
+      await fabricTab.click();
       await expect(page.locator('.fabric-bar')).toBeVisible({ timeout: 5000 });
     });
   });

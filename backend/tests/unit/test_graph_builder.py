@@ -909,3 +909,13 @@ class TestBuildChameleonSliceNodeElements:
         assert len(instances) == 3
         for inst in instances:
             assert inst["data"]["parent"] == "chameleon:slice-cluster"
+
+
+def test_network_node_public_ips_are_comma_joined():
+    data = fabnetv4_slice()
+    data["networks"][0]["public_ips"] = ["203.0.113.10", "203.0.113.11"]
+
+    result = build_graph(data)
+
+    network = next(node for node in result["nodes"] if node["data"].get("element_type") == "network")
+    assert network["data"]["public_ips"] == "203.0.113.10, 203.0.113.11"

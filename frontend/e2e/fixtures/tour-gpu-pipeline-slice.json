@@ -1,0 +1,515 @@
+{
+ "name": "gpu-pipeline",
+ "id": "tour-gpu-pipeline-id",
+ "state": "StableOK",
+ "dirty": false,
+ "lease_start": "2026-11-10T14:00:00Z",
+ "lease_end": "2026-11-12T14:00:00Z",
+ "error_messages": [],
+ "nodes": [
+  {
+   "name": "ingest",
+   "site": "TACC",
+   "site_group": "",
+   "host": "tacc-w2.fabric-testbed.net",
+   "cores": 8,
+   "ram": 32,
+   "disk": 100,
+   "image": "default_ubuntu_22",
+   "image_type": "qcow2",
+   "management_ip": "198.51.100.11",
+   "reservation_state": "Active",
+   "error_message": "",
+   "username": "ubuntu",
+   "components": [
+    {
+     "name": "ingest-nic1",
+     "model": "NIC_Basic",
+     "type": "NIC",
+     "interfaces": [
+      {
+       "name": "ingest-nic1-p1",
+       "node_name": "ingest",
+       "network_name": "lan-tacc"
+      }
+     ]
+    }
+   ],
+   "interfaces": [
+    {
+     "name": "ingest-nic1-p1",
+     "node_name": "ingest",
+     "network_name": "lan-tacc"
+    }
+   ]
+  },
+  {
+   "name": "trainer",
+   "site": "TACC",
+   "site_group": "",
+   "host": "tacc-w2.fabric-testbed.net",
+   "cores": 16,
+   "ram": 64,
+   "disk": 200,
+   "image": "default_ubuntu_22",
+   "image_type": "qcow2",
+   "management_ip": "198.51.100.12",
+   "reservation_state": "Active",
+   "error_message": "",
+   "username": "ubuntu",
+   "components": [
+    {
+     "name": "trainer-gpu1",
+     "model": "GPU_RTX6000",
+     "type": "GPU",
+     "interfaces": []
+    },
+    {
+     "name": "trainer-cx6",
+     "model": "NIC_ConnectX_6",
+     "type": "NIC",
+     "interfaces": [
+      {
+       "name": "trainer-cx6-p1",
+       "node_name": "trainer",
+       "network_name": "lan-tacc"
+      },
+      {
+       "name": "trainer-cx6-p2",
+       "node_name": "trainer",
+       "network_name": "wan-l2"
+      }
+     ]
+    }
+   ],
+   "interfaces": [
+    {
+     "name": "trainer-cx6-p1",
+     "node_name": "trainer",
+     "network_name": "lan-tacc"
+    },
+    {
+     "name": "trainer-cx6-p2",
+     "node_name": "trainer",
+     "network_name": "wan-l2"
+    }
+   ]
+  },
+  {
+   "name": "inference",
+   "site": "STAR",
+   "site_group": "",
+   "host": "star-w2.fabric-testbed.net",
+   "cores": 8,
+   "ram": 32,
+   "disk": 100,
+   "image": "default_ubuntu_22",
+   "image_type": "qcow2",
+   "management_ip": "198.51.100.21",
+   "reservation_state": "Active",
+   "error_message": "",
+   "username": "ubuntu",
+   "components": [
+    {
+     "name": "inference-gpu1",
+     "model": "GPU_TeslaT4",
+     "type": "GPU",
+     "interfaces": []
+    },
+    {
+     "name": "inference-nic1",
+     "model": "NIC_Basic",
+     "type": "NIC",
+     "interfaces": [
+      {
+       "name": "inference-nic1-p1",
+       "node_name": "inference",
+       "network_name": "wan-l2"
+      }
+     ]
+    }
+   ],
+   "interfaces": [
+    {
+     "name": "inference-nic1-p1",
+     "node_name": "inference",
+     "network_name": "wan-l2"
+    }
+   ]
+  },
+  {
+   "name": "storage",
+   "site": "STAR",
+   "site_group": "",
+   "host": "star-w2.fabric-testbed.net",
+   "cores": 4,
+   "ram": 16,
+   "disk": 500,
+   "image": "default_ubuntu_22",
+   "image_type": "qcow2",
+   "management_ip": "198.51.100.22",
+   "reservation_state": "Active",
+   "error_message": "",
+   "username": "ubuntu",
+   "components": [
+    {
+     "name": "storage-nic1",
+     "model": "NIC_Basic",
+     "type": "NIC",
+     "interfaces": [
+      {
+       "name": "storage-nic1-p1",
+       "node_name": "storage",
+       "network_name": "wan-l2"
+      }
+     ]
+    }
+   ],
+   "interfaces": [
+    {
+     "name": "storage-nic1-p1",
+     "node_name": "storage",
+     "network_name": "wan-l2"
+    }
+   ]
+  }
+ ],
+ "networks": [
+  {
+   "name": "lan-tacc",
+   "type": "L2Bridge",
+   "layer": "L2",
+   "subnet": "192.168.10.0/24",
+   "gateway": "",
+   "interfaces": [
+    {
+     "name": "ingest-nic1-p1",
+     "node_name": "ingest",
+     "network_name": "lan-tacc"
+    },
+    {
+     "name": "trainer-cx6-p1",
+     "node_name": "trainer",
+     "network_name": "lan-tacc"
+    }
+   ]
+  },
+  {
+   "name": "wan-l2",
+   "type": "L2STS",
+   "layer": "L2",
+   "subnet": "192.168.20.0/24",
+   "gateway": "",
+   "interfaces": [
+    {
+     "name": "trainer-cx6-p2",
+     "node_name": "trainer",
+     "network_name": "wan-l2"
+    },
+    {
+     "name": "inference-nic1-p1",
+     "node_name": "inference",
+     "network_name": "wan-l2"
+    },
+    {
+     "name": "storage-nic1-p1",
+     "node_name": "storage",
+     "network_name": "wan-l2"
+    }
+   ]
+  }
+ ],
+ "facility_ports": [],
+ "port_mirrors": [],
+ "graph": {
+  "nodes": [
+   {
+    "data": {
+     "id": "slice:tour-gpu-pipeline-id",
+     "label": "gpu-pipeline",
+     "element_type": "slice",
+     "state": "StableOK"
+    },
+    "classes": "slice"
+   },
+   {
+    "data": {
+     "id": "node:tour-gpu-pipeline-id:ingest",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "ingest\n@ TACC\n8c / 32G / 100G",
+     "element_type": "node",
+     "name": "ingest",
+     "site": "TACC",
+     "cores": 8,
+     "ram": 32,
+     "disk": 100,
+     "state": "Active",
+     "state_bg": "#e0f2f1",
+     "state_color": "#008e7a",
+     "state_bg_dark": "#0d2e26",
+     "state_color_dark": "#4dd0b8",
+     "testbed": "FABRIC",
+     "site_group": "",
+     "image": "default_ubuntu_22",
+     "management_ip": "198.51.100.11",
+     "username": "ubuntu",
+     "host": "tacc-w2.fabric-testbed.net"
+    },
+    "classes": "vm"
+   },
+   {
+    "data": {
+     "id": "comp:tour-gpu-pipeline-id:ingest:ingest-nic1",
+     "parent_vm": "node:tour-gpu-pipeline-id:ingest",
+     "label": "nic1",
+     "element_type": "component",
+     "name": "ingest-nic1",
+     "model": "NIC_Basic",
+     "node_name": "ingest"
+    },
+    "classes": "component component-nic"
+   },
+   {
+    "data": {
+     "id": "node:tour-gpu-pipeline-id:trainer",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "trainer\n@ TACC\n16c / 64G / 200G\nRTX",
+     "element_type": "node",
+     "name": "trainer",
+     "site": "TACC",
+     "cores": 16,
+     "ram": 64,
+     "disk": 200,
+     "state": "Active",
+     "state_bg": "#e0f2f1",
+     "state_color": "#008e7a",
+     "state_bg_dark": "#0d2e26",
+     "state_color_dark": "#4dd0b8",
+     "testbed": "FABRIC",
+     "site_group": "",
+     "image": "default_ubuntu_22",
+     "management_ip": "198.51.100.12",
+     "username": "ubuntu",
+     "host": "tacc-w2.fabric-testbed.net"
+    },
+    "classes": "vm"
+   },
+   {
+    "data": {
+     "id": "comp:tour-gpu-pipeline-id:trainer:trainer-cx6",
+     "parent_vm": "node:tour-gpu-pipeline-id:trainer",
+     "label": "cx6",
+     "element_type": "component",
+     "name": "trainer-cx6",
+     "model": "NIC_ConnectX_6",
+     "node_name": "trainer"
+    },
+    "classes": "component component-nic"
+   },
+   {
+    "data": {
+     "id": "node:tour-gpu-pipeline-id:inference",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "inference\n@ STAR\n8c / 32G / 100G\nT4",
+     "element_type": "node",
+     "name": "inference",
+     "site": "STAR",
+     "cores": 8,
+     "ram": 32,
+     "disk": 100,
+     "state": "Active",
+     "state_bg": "#e0f2f1",
+     "state_color": "#008e7a",
+     "state_bg_dark": "#0d2e26",
+     "state_color_dark": "#4dd0b8",
+     "testbed": "FABRIC",
+     "site_group": "",
+     "image": "default_ubuntu_22",
+     "management_ip": "198.51.100.21",
+     "username": "ubuntu",
+     "host": "star-w2.fabric-testbed.net"
+    },
+    "classes": "vm"
+   },
+   {
+    "data": {
+     "id": "comp:tour-gpu-pipeline-id:inference:inference-nic1",
+     "parent_vm": "node:tour-gpu-pipeline-id:inference",
+     "label": "nic1",
+     "element_type": "component",
+     "name": "inference-nic1",
+     "model": "NIC_Basic",
+     "node_name": "inference"
+    },
+    "classes": "component component-nic"
+   },
+   {
+    "data": {
+     "id": "node:tour-gpu-pipeline-id:storage",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "storage\n@ STAR\n4c / 16G / 500G",
+     "element_type": "node",
+     "name": "storage",
+     "site": "STAR",
+     "cores": 4,
+     "ram": 16,
+     "disk": 500,
+     "state": "Active",
+     "state_bg": "#e0f2f1",
+     "state_color": "#008e7a",
+     "state_bg_dark": "#0d2e26",
+     "state_color_dark": "#4dd0b8",
+     "testbed": "FABRIC",
+     "site_group": "",
+     "image": "default_ubuntu_22",
+     "management_ip": "198.51.100.22",
+     "username": "ubuntu",
+     "host": "star-w2.fabric-testbed.net"
+    },
+    "classes": "vm"
+   },
+   {
+    "data": {
+     "id": "comp:tour-gpu-pipeline-id:storage:storage-nic1",
+     "parent_vm": "node:tour-gpu-pipeline-id:storage",
+     "label": "nic1",
+     "element_type": "component",
+     "name": "storage-nic1",
+     "model": "NIC_Basic",
+     "node_name": "storage"
+    },
+    "classes": "component component-nic"
+   },
+   {
+    "data": {
+     "id": "net:tour-gpu-pipeline-id:lan-tacc",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "lan-tacc\n(L2Bridge)",
+     "element_type": "network",
+     "name": "lan-tacc",
+     "type": "L2Bridge",
+     "layer": "L2",
+     "subnet": "192.168.10.0/24",
+     "gateway": ""
+    },
+    "classes": "network-l2"
+   },
+   {
+    "data": {
+     "id": "net:tour-gpu-pipeline-id:wan-l2",
+     "parent": "slice:tour-gpu-pipeline-id",
+     "label": "wan-l2\n(L2STS)",
+     "element_type": "network",
+     "name": "wan-l2",
+     "type": "L2STS",
+     "layer": "L2",
+     "subnet": "192.168.20.0/24",
+     "gateway": ""
+    },
+    "classes": "network-l2"
+   }
+  ],
+  "edges": [
+   {
+    "data": {
+     "id": "edge:tour-gpu-pipeline-id:ingest-nic1-p1",
+     "source": "comp:tour-gpu-pipeline-id:ingest:ingest-nic1",
+     "target": "net:tour-gpu-pipeline-id:lan-tacc",
+     "source_vm": "node:tour-gpu-pipeline-id:ingest",
+     "source_comp": "comp:tour-gpu-pipeline-id:ingest:ingest-nic1",
+     "component_name": "ingest-nic1",
+     "label": "nic1-p1",
+     "element_type": "interface",
+     "interface_name": "ingest-nic1-p1",
+     "node_name": "ingest",
+     "network_name": "lan-tacc",
+     "vlan": "",
+     "mac": "",
+     "ip_addr": "",
+     "bandwidth": ""
+    },
+    "classes": "edge-l2"
+   },
+   {
+    "data": {
+     "id": "edge:tour-gpu-pipeline-id:trainer-cx6-p1",
+     "source": "comp:tour-gpu-pipeline-id:trainer:trainer-cx6",
+     "target": "net:tour-gpu-pipeline-id:lan-tacc",
+     "source_vm": "node:tour-gpu-pipeline-id:trainer",
+     "source_comp": "comp:tour-gpu-pipeline-id:trainer:trainer-cx6",
+     "component_name": "trainer-cx6",
+     "label": "cx6-p1",
+     "element_type": "interface",
+     "interface_name": "trainer-cx6-p1",
+     "node_name": "trainer",
+     "network_name": "lan-tacc",
+     "vlan": "",
+     "mac": "",
+     "ip_addr": "",
+     "bandwidth": ""
+    },
+    "classes": "edge-l2"
+   },
+   {
+    "data": {
+     "id": "edge:tour-gpu-pipeline-id:trainer-cx6-p2",
+     "source": "comp:tour-gpu-pipeline-id:trainer:trainer-cx6",
+     "target": "net:tour-gpu-pipeline-id:wan-l2",
+     "source_vm": "node:tour-gpu-pipeline-id:trainer",
+     "source_comp": "comp:tour-gpu-pipeline-id:trainer:trainer-cx6",
+     "component_name": "trainer-cx6",
+     "label": "cx6-p2",
+     "element_type": "interface",
+     "interface_name": "trainer-cx6-p2",
+     "node_name": "trainer",
+     "network_name": "wan-l2",
+     "vlan": "",
+     "mac": "",
+     "ip_addr": "",
+     "bandwidth": ""
+    },
+    "classes": "edge-l2"
+   },
+   {
+    "data": {
+     "id": "edge:tour-gpu-pipeline-id:inference-nic1-p1",
+     "source": "comp:tour-gpu-pipeline-id:inference:inference-nic1",
+     "target": "net:tour-gpu-pipeline-id:wan-l2",
+     "source_vm": "node:tour-gpu-pipeline-id:inference",
+     "source_comp": "comp:tour-gpu-pipeline-id:inference:inference-nic1",
+     "component_name": "inference-nic1",
+     "label": "nic1-p1",
+     "element_type": "interface",
+     "interface_name": "inference-nic1-p1",
+     "node_name": "inference",
+     "network_name": "wan-l2",
+     "vlan": "",
+     "mac": "",
+     "ip_addr": "",
+     "bandwidth": ""
+    },
+    "classes": "edge-l2"
+   },
+   {
+    "data": {
+     "id": "edge:tour-gpu-pipeline-id:storage-nic1-p1",
+     "source": "comp:tour-gpu-pipeline-id:storage:storage-nic1",
+     "target": "net:tour-gpu-pipeline-id:wan-l2",
+     "source_vm": "node:tour-gpu-pipeline-id:storage",
+     "source_comp": "comp:tour-gpu-pipeline-id:storage:storage-nic1",
+     "component_name": "storage-nic1",
+     "label": "nic1-p1",
+     "element_type": "interface",
+     "interface_name": "storage-nic1-p1",
+     "node_name": "storage",
+     "network_name": "wan-l2",
+     "vlan": "",
+     "mac": "",
+     "ip_addr": "",
+     "bandwidth": ""
+    },
+    "classes": "edge-l2"
+   }
+  ]
+ }
+}

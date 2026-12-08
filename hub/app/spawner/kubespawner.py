@@ -18,6 +18,34 @@ logger = logging.getLogger(__name__)
 _k8s_initialized = False
 
 
+_api_client: "k8s_client.ApiClient | None" = None
+
+
+def core_v1_api() -> "k8s_client.CoreV1Api":
+    """CoreV1Api over one shared ApiClient for the whole process.
+
+    ``CoreV1Api()`` with no argument builds a fresh ApiClient and aiohttp session on
+    every call and never closes it ("Unclosed client session"). One shared client
+    reuses its connection pool to the API server and is closed at shutdown by
+    ``close_k8s_client()``. Call only after ``await _ensure_k8s_client()`` and from
+    inside the running event loop (the client opens its session on construction).
+    """
+    global _api_client
+    if _api_client is None:
+        _api_client = k8s_client.ApiClient()
+    return k8s_client.CoreV1Api(_api_client)
+
+
+async def close_k8s_client() -> None:
+    """Close the shared ApiClient (hub lifespan shutdown)."""
+    global _api_client
+    if _api_client is not None:
+        try:
+            await _api_client.close()
+        finally:
+            _api_client = None
+
+
 async def _ensure_k8s_client() -> None:
     """Initialize the kubernetes_asyncio client (in-cluster or kubeconfig)."""
     global _k8s_initialized
@@ -78,7 +106,7 @@ async def create_token_secret(username: str, token_data: dict[str, Any]) -> str:
         data=secret_data,
     )
 
-    core_v1 = k8s_client.CoreV1Api()
+    core_v1 = core_v1_api()
     try:
         await core_v1.read_namespaced_secret(name=secret_name, namespace=namespace)
         # Exists — replace
@@ -136,7 +164,7 @@ async def spawn_user_pod(
         extra_env=config.get("extra_env"),
     )
 
-    core_v1 = k8s_client.CoreV1Api()
+    core_v1 = core_v1_api()
 
     # Create pod (delete stale pod first if it exists)
     try:
@@ -218,7 +246,7 @@ async def stop_user_pod(username: str) -> None:
     pod_name = f"loomai-{safe_name}"
     namespace = settings.K8S_NAMESPACE
 
-    core_v1 = k8s_client.CoreV1Api()
+    core_v1 = core_v1_api()
 
     # Delete pod
     try:
@@ -261,7 +289,7 @@ async def get_pod_status(username: str) -> dict[str, Any]:
     pod_name = f"loomai-{safe_name}"
     namespace = settings.K8S_NAMESPACE
 
-    core_v1 = k8s_client.CoreV1Api()
+    core_v1 = core_v1_api()
 
     try:
         pod = await core_v1.read_namespaced_pod(name=pod_name, namespace=namespace)

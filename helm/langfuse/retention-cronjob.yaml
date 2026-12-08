@@ -1,0 +1,93 @@
+# Langfuse 90-day retention (self-hosted, no EE licence, so Langfuse's own
+# project data-retention setting is unavailable). Enforced at the storage layer:
+#
+#   1. ClickHouse: row TTL of 90 days on every table holding trace data. The
+#      job re-applies the TTL (idempotent; a Langfuse upgrade that recreates a
+#      table would drop it) and runs MATERIALIZE TTL so expiry does not wait
+#      for a background merge.
+#   2. S3 (SeaweedFS all-in-one, bucket "langfuse"): raw ingestion events,
+#      media and batch exports older than 90 days are deleted with rclone.
+#
+# Credentials come from the secrets the Langfuse chart already created; this
+# manifest holds none. Apply: kubectl apply -n langfuse -f this-file
+# Run once now: kubectl -n langfuse create job --from=cronjob/langfuse-retention langfuse-retention-manual
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: langfuse-retention
+  namespace: langfuse
+  labels:
+    app.kubernetes.io/name: langfuse-retention
+spec:
+  schedule: "17 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      ttlSecondsAfterFinished: 604800
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: langfuse-retention
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+          containers:
+            - name: clickhouse-ttl
+              image: clickhouse/clickhouse-server:26.8.36.3
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  C="clickhouse-client --host clickhouse.langfuse.svc.cluster.local --user langfuse --password $CLICKHOUSE_PASSWORD"
+                  for t in "events_core start_time" "events_full start_time" "observations start_time" \
+                           "traces timestamp" "scores timestamp" "dataset_run_items_rmt created_at" \
+                           "blob_storage_file_log created_at"; do
+                    set -- $t
+                    $C -q "ALTER TABLE default.$1 MODIFY TTL toDateTime($2) + INTERVAL $RETENTION_DAYS DAY"
+                    $C -q "ALTER TABLE default.$1 MATERIALIZE TTL SETTINGS mutations_sync = 1"
+                    echo "ttl ok: $1"
+                  done
+              env:
+                - name: RETENTION_DAYS
+                  value: "90"
+                - name: HOME
+                  value: /tmp
+                - name: CLICKHOUSE_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: langfuse-bootstrap
+                      key: clickhouse-password
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 512Mi }
+            - name: s3-expire
+              image: rclone/rclone:1.68.2
+              args: ["delete", "--min-age", "90d", "-v", "lf:langfuse"]
+              env:
+                - name: RCLONE_CONFIG_LF_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_LF_PROVIDER
+                  value: SeaweedFS
+                - name: RCLONE_CONFIG_LF_ENDPOINT
+                  value: http://langfuse-s3-all-in-one:8333
+                - name: RCLONE_CONFIG_LF_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: langfuse-s3-auth
+                      key: accessKey
+                - name: RCLONE_CONFIG_LF_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: langfuse-s3-auth
+                      key: secretKey
+                - name: HOME
+                  value: /tmp
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { memory: 256Mi }

@@ -7,11 +7,12 @@ import type { ConfigStatus, ProjectInfo, SliceKeySet, LoomAISettings, ToolConfig
 import type { SettingTestResult, ToolInstallInfo } from '../api/client';
 import ToolInstallOverlay from './ToolInstallOverlay';
 import MCPServersPanel from './MCPServersPanel';
+import { CAPTURE_CONSENT_LABEL, CaptureConsentDetails } from './ConsentPrompt';
 import { confirmDialog } from './AppDialogProvider';
 import '../styles/configure.css';
 
 /* ---------- Section definitions ---------- */
-type SectionId = 'profile' | 'ssh' | 'fablib' | 'projects' | 'llms' | 'ai-tools' | 'mcp' | 'agents' | 'chameleon' | 'sphere' | 'appearance' | 'storage';
+export type SectionId = 'profile' | 'ssh' | 'fablib' | 'projects' | 'llms' | 'ai-tools' | 'mcp' | 'agents' | 'chameleon' | 'sphere' | 'appearance' | 'storage';
 
 interface SectionDef {
   id: SectionId;
@@ -117,10 +118,12 @@ interface ConfigureViewProps {
   onHiddenProjectsChange?: (hidden: Set<string>) => void;
   /** Full project list from Core API (more complete than JWT-only list) */
   allProjects?: ProjectInfo[];
+  /** Section to open on (e.g. 'llms' from the consent prompt's link). */
+  initialSection?: SectionId;
 }
 
-export default function ConfigureView({ onConfigured, onClose, hiddenProjects, onHiddenProjectsChange, allProjects }: ConfigureViewProps) {
-  const [activeSection, setActiveSection] = useState<SectionId>('profile');
+export default function ConfigureView({ onConfigured, onClose, hiddenProjects, onHiddenProjectsChange, allProjects, initialSection }: ConfigureViewProps) {
+  const [activeSection, setActiveSection] = useState<SectionId>(initialSection ?? 'profile');
   const [status, setStatus] = useState<ConfigStatus | null>(null);
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [bastionLogin, setBastionLogin] = useState('');
@@ -218,6 +221,14 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
 
   // Views
   const [federatedViewEnabled, setFederatedViewEnabled] = useState(false);
+  const [captureConversations, setCaptureConversations] = useState(false);
+  const [captureSaving, setCaptureSaving] = useState(false);
+  const [captureMsg, setCaptureMsg] = useState('');
+  /** null = unknown yet; false = this deployment collects no conversations. */
+  const [captureConfigured, setCaptureConfigured] = useState<boolean | null>(null);
+  // ai.harness_command_approval — default on; only an explicit false turns it off.
+  const [harnessCommandApproval, setHarnessCommandApproval] = useState(true);
+  const [showTourOnLogin, setShowTourOnLogin] = useState(true);
 
   // Chameleon Cloud
   const [chameleonEnabled, setChameleonEnabled] = useState(false);
@@ -291,6 +302,17 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     try {
       const s = await api.getSettings();
       setSettings(s);
+      setCaptureConversations(!!s.ai?.improvement?.capture_conversations);
+      try {
+        api.getOnboarding()
+          .then(o => {
+            setCaptureConversations(!!o.capture_conversations);
+            setCaptureConfigured(o.capture_configured !== false);
+          })
+          .catch(() => { /* keep the settings copy */ });
+      } catch { /* endpoint unavailable: keep the settings copy */ }
+      setHarnessCommandApproval(s.ai?.harness_command_approval !== false);
+      setShowTourOnLogin(s.ui?.show_tour_on_login ?? true);
       // Populate form fields from settings
       if (s.fabric.project_id) setSelectedProject(s.fabric.project_id);
       if (s.fabric.bastion_username) setBastionLogin(s.fabric.bastion_username);
@@ -680,6 +702,13 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
           custom_providers: customProviders,
           tools: aiTools,
           assistant: settings?.ai.assistant,
+          // ai.improvement (conversation-capture consent) is deliberately not
+          // sent: it changes only through PUT /api/settings/onboarding (the
+          // checkbox below saves at once), and the backend ignores it here, so
+          // a stale form can never revert a choice made elsewhere.
+          harness_command_approval: harnessCommandApproval,
+          // Keep Langfuse config as stored (secret stays masked; the backend restores it).
+          langfuse: settings?.ai.langfuse,
         },
         chameleon: {
           enabled: chameleonEnabled,
@@ -709,6 +738,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         views: {
           federated_enabled: federatedViewEnabled,
         },
+        ui: { ...(settings?.ui ?? {}), show_tour_on_login: showTourOnLogin },
       };
 
       // Save via unified settings API (writes settings.json + regenerates fabric_rc + ssh_config)
@@ -830,6 +860,8 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     if (sshCommandLine !== settings.fabric.ssh_command_line) return true;
     if (aiServerUrl !== settings.ai.ai_server_url) return true;
     if (nrpServerUrl !== settings.ai.nrp_server_url) return true;
+    if (harnessCommandApproval !== (settings.ai?.harness_command_approval !== false)) return true;
+    if (showTourOnLogin !== (settings.ui?.show_tour_on_login ?? true)) return true;
     if (agentLeaseHours !== (settings.fabric.slice_policy?.max_lease_hours ?? 6)) return true;
     if (federatedViewEnabled !== !!(settings.views?.federated_enabled ?? settings.views?.composite_enabled)) return true;
     if (chameleonEnabled !== !!settings.chameleon?.enabled) return true;
@@ -860,7 +892,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     federatedViewEnabled, chameleonEnabled, chameleonSshKey, chameleonPasswordUsername,
     chameleonPassword, chameleonSites, avoidSet,
     sphereEnabled, sphereGrpcEndpoint, sphereDefaultProject, sphereUsername, spherePassword,
-    litellmApiKey, nrpApiKey, customProviders,
+    litellmApiKey, nrpApiKey, customProviders, harnessCommandApproval, showTourOnLogin,
   ]);
 
   const requestClose = useCallback(async () => {
@@ -1815,6 +1847,47 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         </button>
       </div>
 
+      <div className="configure-section" data-testid="settings-improvement">
+        <h3>Help Improve LoomAI</h3>
+        {captureConfigured === false && (
+          <p style={{ fontSize: 12, margin: '0 0 8px' }} data-testid="settings-capture-not-collected">
+            Nothing is being collected in this deployment: no conversation collector is configured, so neither
+            your conversations nor feedback leave LoomAI. Ratings and feedback you give stay in your own workspace.
+          </p>
+        )}
+        <label style={{ fontSize: 12, cursor: 'pointer', display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={captureConversations}
+            disabled={captureSaving}
+            onChange={async e => {
+              // Saved at once and only through the consent endpoint (never the
+              // full-settings save), which also records when the choice was made.
+              const next = e.target.checked;
+              const prev = captureConversations;
+              setCaptureConversations(next);
+              setCaptureSaving(true);
+              setCaptureMsg('');
+              try {
+                const o = await api.updateOnboarding({ capture_conversations: next });
+                setCaptureConversations(!!o.capture_conversations);
+                setCaptureMsg('Saved');
+              } catch (err: any) {
+                setCaptureConversations(prev);
+                setCaptureMsg(`Could not save: ${err?.message || 'error'}`);
+              } finally {
+                setCaptureSaving(false);
+              }
+            }}
+            data-testid="settings-capture-conversations"
+            style={{ marginTop: 2 }}
+          />
+          <span>{CAPTURE_CONSENT_LABEL}{captureConfigured === false ? ' (no effect in this deployment)' : ''}</span>
+        </label>
+        {captureMsg && <div style={{ fontSize: 11, margin: '4px 0 0 22px', color: 'var(--fabric-text-muted)' }} data-testid="settings-capture-status">{captureMsg}</div>}
+        <CaptureConsentDetails style={{ fontSize: 11, color: 'var(--fabric-text-muted)', margin: '6px 0 0 22px', lineHeight: 1.5 }} />
+      </div>
+
       <div className="configure-section">
         <h3>Model Proxy</h3>
         <p>Local model proxy port for tools with hardcoded model references.</p>
@@ -2012,6 +2085,20 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
 
       <div className="configure-section">
         <h3>Harnesses</h3>
+        <label style={{ fontSize: 12, cursor: 'pointer', display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+          <input
+            type="checkbox"
+            checked={harnessCommandApproval}
+            onChange={e => setHarnessCommandApproval(e.target.checked)}
+            data-testid="settings-harness-command-approval"
+            style={{ marginTop: 2 }}
+          />
+          <span>Ask before coding agents run shell commands (recommended)</span>
+        </label>
+        <p style={{ fontSize: 11, color: 'var(--fabric-text-muted)', margin: '6px 0 10px 22px', lineHeight: 1.5 }}>
+          Coding agents (OpenCode, Pi, Claude Code, Codex, Goose) run next to your FABRIC credentials, so each shell
+          command waits for your approval; read-only tools stay allowed. Saving re-syncs the harness configs.
+        </p>
         <div className="harness-config-list">
           {MANAGED_HARNESSES.map((harness) => {
             const current = harnessStatusByName.get(harness.name);
@@ -2193,8 +2280,8 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
             </div>
           </div>
           <p style={{ fontSize: 11, opacity: 0.7, marginTop: 8 }}>
-            Once enabled and saved, a <strong>SPHERE</strong> entry appears in the VIEW
-            menu showing your realizations and their topology.
+            Once enabled and saved, a <strong>SPHERE</strong> entry appears in the
+            Facilities menu showing your realizations and their topology.
           </p>
         </div>
       )}
@@ -2495,17 +2582,15 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer', marginTop: 4 }}>
           <input
             type="checkbox"
-            checked={localStorage.getItem('fabric-tour-dismissed') !== 'true'}
-            onChange={(e) => {
-              if (e.target.checked) {
-                localStorage.removeItem('fabric-tour-dismissed');
-              } else {
-                localStorage.setItem('fabric-tour-dismissed', 'true');
-              }
-            }}
+            checked={showTourOnLogin}
+            onChange={(e) => setShowTourOnLogin(e.target.checked)}
+            data-testid="settings-show-tour-on-login"
           />
-          Show guided tour on next session
+          Show the Discover LoomAI tour when I sign in
         </label>
+        <p style={{ fontSize: 11, color: 'var(--fabric-text-muted)', margin: '6px 0 0 24px', lineHeight: 1.5 }}>
+          Starts once per browser session. You can always take it from the account menu (Take a tour).
+        </p>
       </div>
     </>
   );

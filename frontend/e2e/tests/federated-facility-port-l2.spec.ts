@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTitleView } from '../helpers/gui-helpers';
 
 const API_URL = 'http://localhost:8000/api';
 
@@ -76,8 +77,7 @@ test.describe('Federated Facility Port L2 workflow', () => {
     });
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"]').click();
-    await page.locator('.title-pill-option', { hasText: /Federated Slice|Composite/i }).click();
+    await openTitleView(page, /Federated slices|Composite/i);
     await expect(page.locator('.composite-bar')).toBeVisible({ timeout: 10_000 });
 
     const select = page.locator('select.composite-bar-select');

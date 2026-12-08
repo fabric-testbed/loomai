@@ -232,4 +232,70 @@ describe('CytoscapeGraph topology context menu', () => {
     expect(screen.getByTestId('topology-context-menu')).toBeVisible();
     expect(screen.queryByTestId('topology-context-delete')).not.toBeInTheDocument();
   });
+  it('offers Public IPs on a FABNetv4Ext network and names the network in the action', () => {
+    const { onContextAction } = renderGraph();
+    cytoscapeState.rightClickTarget = makeMockNode({
+      id: 'net:slice-1:ext1',
+      element_type: 'network',
+      name: 'ext1',
+      type: 'FABNetv4Ext',
+      layer: 'L3',
+      slice_id: 'slice-1',
+    }, ['network-l3']);
+
+    fireEvent.mouseUp(screen.getByTestId('topology-graph'), { button: 2, clientX: 40, clientY: 50 });
+    fireEvent.click(screen.getByTestId('topology-context-public-ips'));
+
+    expect(onContextAction).toHaveBeenCalledWith({
+      type: 'request-public-ip',
+      networkName: 'ext1',
+      elements: [expect.objectContaining({ name: 'ext1', type: 'FABNetv4Ext' })],
+    });
+  });
+
+  it('does not offer Public IPs on a private FABNetv4 network', () => {
+    renderGraph();
+    cytoscapeState.rightClickTarget = makeMockNode({
+      id: 'net:slice-1:fab1',
+      element_type: 'network',
+      name: 'fab1',
+      type: 'FABNetv4',
+      layer: 'L3',
+    }, ['network-l3']);
+
+    fireEvent.mouseUp(screen.getByTestId('topology-graph'), { button: 2, clientX: 40, clientY: 50 });
+
+    expect(screen.queryByTestId('topology-context-public-ips')).toBeNull();
+  });
+
+  it('offers SSH Key Access on a VM with a management IP', () => {
+    const { onContextAction } = renderGraph();
+    cytoscapeState.rightClickTarget = makeMockNode({
+      id: 'node:slice-1:node1',
+      element_type: 'node',
+      name: 'node1',
+      management_ip: '192.0.2.10',
+    }, ['vm']);
+
+    fireEvent.mouseUp(screen.getByTestId('topology-graph'), { button: 2, clientX: 40, clientY: 50 });
+    fireEvent.click(screen.getByTestId('topology-context-ssh-keys'));
+
+    expect(onContextAction).toHaveBeenCalledWith({
+      type: 'manage-ssh-keys',
+      elements: [expect.objectContaining({ name: 'node1' })],
+    });
+  });
+
+  it('offers slice-wide SSH Key Access from the slice menu', () => {
+    const { onContextAction } = renderGraph(vi.fn(), {
+      name: 'slice-a',
+      nodes: [{ name: 'node1', site: 'TACC', management_ip: '192.0.2.10', components: [] }],
+    });
+    cytoscapeState.rightClickTarget = makeMockNode({ id: 'slice-a', name: 'slice-a', label: 'slice-a' }, ['slice']);
+
+    fireEvent.mouseUp(screen.getByTestId('topology-graph'), { button: 2, clientX: 40, clientY: 50 });
+    fireEvent.click(screen.getByTestId('topology-context-slice-ssh-keys'));
+
+    expect(onContextAction).toHaveBeenCalledWith({ type: 'manage-ssh-keys', elements: [], sliceNames: ['slice-a'] });
+  });
 });

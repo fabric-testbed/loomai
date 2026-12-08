@@ -28,6 +28,11 @@ grpcio>=1.60.0
 # passes. Bump this floor whenever the stubs are regenerated
 # (scripts/gen_sphere_grpc.sh).
 protobuf>=6.33.5
+# OpenTelemetry (imported at module scope by app/telemetry.py; keep in sync with requirements.txt)
+opentelemetry-sdk>=1.27
+opentelemetry-exporter-otlp-proto-http>=1.27
+opentelemetry-instrumentation-fastapi>=0.48b0
+opentelemetry-instrumentation-httpx>=0.48b0
 pytest
 pytest-cov
 pytest-asyncio

@@ -445,16 +445,8 @@ class TunnelManager:
         """Listener thread: establish SSH, then serve HTTP proxy."""
         try:
             # 1. Look up node
-            fablib = get_fablib()
-            from app.slice_registry import get_slice_uuid
-            uuid_val = get_slice_uuid(info.slice_name)
-            if uuid_val:
-                try:
-                    slice_obj = fablib.get_slice(slice_id=uuid_val)
-                except Exception:
-                    slice_obj = fablib.get_slice(info.slice_name)
-            else:
-                slice_obj = fablib.get_slice(info.slice_name)
+            from app.project_slices import lookup_fabric_slice
+            slice_obj = lookup_fabric_slice(get_fablib(), info.slice_name, allow_shared=True)
             node_obj = slice_obj.get_node(info.node_name)
             mgmt_ip = str(node_obj.get_management_ip())
             if not mgmt_ip:

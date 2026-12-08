@@ -1,0 +1,122 @@
+/* Plain-language failure card (FailureExplanationCard) and the
+   "Did the assistant help?" prompt (FeedbackEpisodePrompt). */
+
+.failure-card {
+  padding: 8px 10px;
+  margin: 6px 0;
+  border-radius: 4px;
+  background: rgba(226, 82, 65, 0.05);
+  border: 1px solid rgba(226, 82, 65, 0.2);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fabric-text, #374955);
+}
+.failure-card.compact { padding: 4px 6px; margin: 2px 0; }
+.failure-card-cause {
+  font-weight: 600;
+  color: var(--fabric-coral, #e25241);
+  margin-bottom: 4px;
+}
+.failure-card-sliver { font-weight: 400; color: var(--fabric-text-muted, #6b7b86); }
+.failure-card-action {
+  color: var(--fabric-text, #374955);
+  padding: 4px 8px;
+  margin-bottom: 4px;
+  border-radius: 4px;
+  background: rgba(0, 142, 122, 0.06);
+  border: 1px solid rgba(0, 142, 122, 0.15);
+}
+.failure-card-action strong { color: var(--fabric-teal, #008e7a); }
+.failure-card-raw summary {
+  cursor: pointer;
+  color: var(--fabric-text-muted, #6b7b86);
+  font-size: 11px;
+  user-select: none;
+}
+.failure-card-raw pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  max-height: 200px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11px;
+  background: var(--fabric-bg-tint, rgba(0, 0, 0, 0.03));
+  border: 1px solid var(--fabric-border, rgba(0, 0, 0, 0.08));
+  border-radius: 3px;
+}
+.failure-card-explain {
+  margin-top: 6px;
+  padding: 3px 10px;
+  font-size: 11px;
+  border-radius: 4px;
+  border: 1px solid var(--fabric-primary, #5798bc);
+  background: transparent;
+  color: var(--fabric-primary, #5798bc);
+  cursor: pointer;
+}
+.failure-card-explain:hover:not(:disabled) { background: var(--fabric-primary, #5798bc); color: var(--fabric-white, #fff); }
+.failure-card-explain:disabled { opacity: 0.6; cursor: default; }
+
+/* Non-blocking feedback prompt: a small card in the corner, never a modal. */
+.feedback-prompt {
+  position: fixed;
+  left: 16px;
+  bottom: 16px;
+  z-index: 9000;
+  width: min(360px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--fabric-white, #fff);
+  color: var(--fabric-text, #374955);
+  border: 1px solid var(--fabric-border-solid, #d0d7de);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
+  font-size: 12px;
+}
+.feedback-prompt-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+.feedback-prompt-question { font-weight: 600; line-height: 1.4; }
+.feedback-prompt-close {
+  border: none;
+  background: transparent;
+  color: var(--fabric-text-muted, #6b7b86);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  padding: 0 2px;
+}
+.feedback-prompt-answers { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
+.feedback-prompt-answers button {
+  padding: 3px 8px;
+  font-size: 11px;
+  border-radius: 12px;
+  border: 1px solid var(--fabric-border-solid, #d0d7de);
+  background: var(--fabric-bg-tint, #f6f8fa);
+  color: var(--fabric-text, #374955);
+  cursor: pointer;
+}
+.feedback-prompt-answers button:hover:not(:disabled) { border-color: var(--fabric-primary, #5798bc); color: var(--fabric-primary, #5798bc); }
+.feedback-prompt-comment-toggle {
+  margin-top: 6px;
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: var(--fabric-primary, #5798bc);
+  cursor: pointer;
+}
+.feedback-prompt textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  min-height: 56px;
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--fabric-border-solid, #d0d7de);
+  background: var(--fabric-input-bg, #fff);
+  color: inherit;
+  resize: vertical;
+}
+.feedback-prompt-note { margin-top: 4px; font-size: 10px; color: var(--fabric-text-muted, #6b7b86); }
+.feedback-prompt-thanks { color: var(--fabric-teal, #008e7a); font-weight: 600; }

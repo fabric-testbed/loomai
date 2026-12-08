@@ -1,7 +1,7 @@
 {
   "name": "fabric-webgui",
   "private": true,
-  "version": "0.9.1",
+  "version": "0.9.10",
   "type": "module",
   "scripts": {
     "dev": "next dev -p 3000",
@@ -54,12 +54,12 @@
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^6.0.1",
-    "eslint": "^10.4.1",
+    "eslint": "^10.16.0",
     "eslint-plugin-react-hooks": "^7.1.1",
     "jsdom": "^30.0.1",
     "postcss": "^8.5.23",
     "typescript": "~5.6.2",
-    "typescript-eslint": "^8.60.1",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^4.1.2"
   }
 }

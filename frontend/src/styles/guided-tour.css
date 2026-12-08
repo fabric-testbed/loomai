@@ -42,6 +42,19 @@
   margin-bottom: 12px;
 }
 
+.tour-dont-show {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 400;
+  text-transform: none;
+  letter-spacing: normal;
+  color: #4a5d75;
+  margin-bottom: 8px;
+  cursor: pointer;
+}
+
 .tour-nav {
   display: flex;
   align-items: center;
@@ -78,8 +91,8 @@
 .tour-btn.skip {
   margin-left: auto;
   border-color: transparent;
-  color: #999;
-  font-weight: 400;
+  color: #4a5d75;
+  font-weight: 500;
 }
 
 .tour-btn.skip:hover {
@@ -375,4 +388,9 @@
 [data-theme="dark"] .help-inline-tour-btn:hover {
   background: #5798bc;
   color: #fff;
+}
+
+[data-theme="dark"] .tour-dont-show,
+[data-theme="dark"] .tour-btn.skip {
+  color: #a6adc8;
 }

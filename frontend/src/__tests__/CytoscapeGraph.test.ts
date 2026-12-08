@@ -2,7 +2,9 @@ import {
   addFederatedSliceBoxContainers,
   graphElementIdSnapshot,
   graphElementIdsChanged,
+  hasSavedLayoutPositions,
   isTopologyElementDeletable,
+  layoutKeysForElementData,
   sanitizeGraphElements,
 } from '../components/CytoscapeGraph';
 
@@ -199,5 +201,39 @@ describe('isTopologyElementDeletable', () => {
       status: 'ACTIVE',
       instance_id: 'inst-1',
     })).toBe(false);
+  });
+});
+
+describe('layoutKeysForElementData', () => {
+  it('keys a node by type and name, not by its slice-specific element id', () => {
+    // The element id embeds the slice id, which changes when a draft is
+    // submitted; the saved layout must still match afterwards.
+    const draft = layoutKeysForElementData({ id: 'node:draft-1234:web', element_type: 'node', name: 'web' });
+    const submitted = layoutKeysForElementData({ id: 'node:9f1c-uuid:web', element_type: 'node', name: 'web' });
+    expect(draft[0]).toBe('node:web');
+    expect(submitted[0]).toBe('node:web');
+  });
+
+  it('distinguishes a node and a network that share a name', () => {
+    expect(layoutKeysForElementData({ id: 'a', element_type: 'node', name: 'x' })[0]).toBe('node:x');
+    expect(layoutKeysForElementData({ id: 'b', element_type: 'network', name: 'x' })[0]).toBe('network:x');
+  });
+
+  it('gives FABNet Internet nodes semantic layout keys before the id fallback', () => {
+    expect(layoutKeysForElementData({ id: 'fabnet-internet-v4', element_type: 'fabnet-internet' })).toEqual([
+      'fabnet-internet:v4',
+      'fabnet-internet:fabric',
+      'id:fabnet-internet-v4',
+    ]);
+    expect(layoutKeysForElementData({ id: 'shared:fabnet-internet-v4', element_type: 'fabnet-internet' })[0])
+      .toBe('fabnet-internet:shared');
+  });
+});
+
+describe('hasSavedLayoutPositions', () => {
+  it('is false for a missing or empty layout', () => {
+    expect(hasSavedLayoutPositions(null)).toBe(false);
+    expect(hasSavedLayoutPositions({ version: 'slice-layout.v1', positions: {} })).toBe(false);
+    expect(hasSavedLayoutPositions({ version: 'slice-layout.v1', positions: { 'node:a': { x: 1, y: 2 } } })).toBe(true);
   });
 });

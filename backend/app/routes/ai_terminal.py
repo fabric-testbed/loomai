@@ -1161,10 +1161,13 @@ def _setup_codex_workspace(cwd: str) -> None:
         # Discover the best model from the provider
         model_id = _discover_codex_model(base_url, api_key)
 
+        from app.harness_config import codex_approval_toml_lines
+
         toml_lines = [
             f'model = "{model_id}"',
             f'model_provider = "{_toml_safe_id(provider_name)}"',
             'model_reasoning_effort = "medium"',
+            *codex_approval_toml_lines(),
             "",
             f"[model_providers.{_toml_safe_id(provider_name)}]",
             f'name = "{provider_name}"',
@@ -3066,6 +3069,15 @@ def seed_ai_tool_defaults() -> None:
         mcp_json_path = os.path.join(cwd, ".mcp.json")
         with open(mcp_json_path, "w") as f:
             json.dump({"mcpServers": claude_mcp_servers(_Path(cwd))}, f, indent=2)
+
+    # A restored backup (or the fresh seed copy above) replaces
+    # ~/.claude/settings.json after the harness sync ran, so re-apply the
+    # ai.harness_command_approval rules to whatever is there now.
+    try:
+        from app.harness_config import sync_claude_command_approval
+        sync_claude_command_approval(workspace=cwd, home=home)
+    except Exception as e:
+        logger.warning("Could not apply Claude Code command approval rules: %s", e)
 
     # Always ensure CLAUDE.md in workspace and project .claude/ dir
     src_claude_md = os.path.join(_CLAUDE_DEFAULTS_DIR, "CLAUDE.md")

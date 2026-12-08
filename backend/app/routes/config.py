@@ -232,9 +232,16 @@ def _read_project_id_from_rc() -> str:
 
 
 def _fetch_uis_person(id_token: str, user_uuid: str) -> dict:
-    """Synchronous UIS people fetch for use with FabricCallManager cache."""
+    """Synchronous UIS people fetch for use with FabricCallManager cache.
+
+    ``as_self=true`` is required: without it UIS returns the *public* view of
+    the person, whose ``roles`` omit memberships in private projects — even
+    when the caller is that same person — so the project picker silently
+    dropped every private project.
+    """
     resp = httpx.get(
         f"https://uis.fabric-testbed.net/people/{user_uuid}",
+        params={"as_self": "true"},
         headers={"Authorization": f"Bearer {id_token}", **get_tracking_headers()},
         timeout=15,
     )
@@ -393,6 +400,14 @@ def get_config_status():
             }
         except Exception:
             token_info = {"error": "Could not decode token"}
+        else:
+            try:
+                exp = token_info.get("exp")
+                if isinstance(exp, (int, float)) and exp > time.time():
+                    from app import onboarding_metrics
+                    onboarding_metrics.record("first_login")
+            except Exception:
+                pass
 
     # Read settings from settings_manager
     from app import settings_manager
@@ -762,6 +777,11 @@ def oauth_callback_post(request: Request, id_token: str = "", refresh_token: str
 async def get_projects():
     token_data = _read_token()
     if not token_data or "id_token" not in token_data:
+        if token_data and token_data.get("refresh_token"):
+            # A refresh token is on file but was never turned into a token:
+            # the exchange for the configured project failed at startup.
+            from app.token_errors import no_token_message
+            raise HTTPException(status_code=400, detail=no_token_message(settings_manager.get_project_id()))
         raise HTTPException(status_code=400, detail="No token available. Upload or login first.")
 
     id_token = token_data["id_token"]
@@ -782,6 +802,8 @@ async def get_projects():
             # Build set of existing UUIDs from JWT
             existing_uuids = {p.get("uuid") for p in projects if isinstance(p, dict)}
             for hp in hub_projects:
+                if isinstance(hp, dict) and hp.get("active") is False:
+                    continue  # listed only so startup can replace it; not selectable
                 if isinstance(hp, dict) and hp.get("uuid") and hp["uuid"] not in existing_uuids:
                     projects.append(hp)
                     existing_uuids.add(hp["uuid"])
@@ -1932,27 +1954,14 @@ _SECRET_MASK = "********"
 
 
 def _walk_secret_fields(settings: dict):
-    """Yield (container_dict, key) for every secret-bearing field in settings."""
-    ai = settings.get("ai") or {}
-    for k in ("fabric_api_key", "nrp_api_key"):
-        if k in ai:
-            yield ai, k
-    for cp in ai.get("custom_providers") or []:
-        if isinstance(cp, dict) and "api_key" in cp:
-            yield cp, "api_key"
-    chm = settings.get("chameleon") or {}
-    pa = chm.get("password_auth")
-    if isinstance(pa, dict) and "password" in pa:
-        yield pa, "password"
-    for site in (chm.get("sites") or {}).values():
-        if isinstance(site, dict):
-            for k in ("app_credential_secret", "password"):
-                if k in site:
-                    yield site, k
-    sph = settings.get("sphere") or {}
-    for k in ("password", "token"):
-        if k in sph:
-            yield sph, k
+    """Yield (container_dict, key) for every secret-bearing field in settings.
+
+    The field list lives in ``settings_manager.iter_secret_fields`` so masking
+    here and at-rest encryption there cannot drift apart.
+    """
+    from app.settings_manager import iter_secret_fields
+    for _path, container, key in iter_secret_fields(settings):
+        yield container, key
 
 
 def _mask_secrets(settings: dict) -> dict:
@@ -1977,6 +1986,9 @@ def _restore_masked_secrets(new: dict, old: dict) -> dict:
     for cp in new_ai.get("custom_providers") or []:
         if isinstance(cp, dict) and cp.get("api_key") == _SECRET_MASK:
             cp["api_key"] = (old_cps.get(cp.get("name")) or {}).get("api_key", "")
+    new_lf = new_ai.get("langfuse")
+    if isinstance(new_lf, dict) and new_lf.get("secret_key") == _SECRET_MASK:
+        new_lf["secret_key"] = ((old_ai.get("langfuse") or {}).get("secret_key", ""))
     old_chm = (old.get("chameleon") or {})
     new_chm = (new.get("chameleon") or {})
     old_pa = old_chm.get("password_auth") or {}
@@ -1999,11 +2011,46 @@ def _restore_masked_secrets(new: dict, old: dict) -> dict:
     return new
 
 
+class OnboardingUpdate(BaseModel):
+    show_tour_on_login: Optional[bool] = None
+    capture_conversations: Optional[bool] = None
+
+
+@router.get("/api/settings/onboarding")
+def get_onboarding():
+    """Onboarding tour + "Help Improve LoomAI" consent-prompt state."""
+    from app import settings_manager
+    return settings_manager.get_onboarding_state()
+
+
+@router.put("/api/settings/onboarding")
+def put_onboarding(body: OnboardingUpdate):
+    """Record a tour preference or a consent answer.
+
+    Unlike PUT /api/settings this touches only these keys, so it does not
+    reset FABlib or re-propagate AI tool configs.
+    """
+    from app import settings_manager
+    return settings_manager.update_onboarding_state(
+        show_tour_on_login=body.show_tour_on_login,
+        capture_conversations=body.capture_conversations,
+    )
+
+
 @router.get("/api/settings")
 def get_settings():
     """Return settings with secret values masked (API keys, passwords, secrets)."""
     from app import settings_manager
     return _mask_secrets(settings_manager.load_settings())
+
+
+def _resync_harnesses_after_approval_change() -> None:
+    """Re-render every managed harness config after ai.harness_command_approval changes."""
+    try:
+        from app.routes.ai_terminal import sync_ai_tool_harness_defaults
+        sync_ai_tool_harness_defaults()
+    except Exception:
+        logger.warning("Harness re-sync after command-approval change failed", exc_info=True)
 
 
 @router.put("/api/settings")
@@ -2029,6 +2076,9 @@ def put_settings(body: dict, background_tasks: BackgroundTasks):
         )
 
     body = _restore_masked_secrets(body, old_settings)
+    # Consent is changed only through PUT /api/settings/onboarding: a form that
+    # loaded settings before the user answered must not flip the answer back.
+    body = settings_manager.strip_consent_keys(body)
     merged_settings = settings_manager.merge_settings_update(old_settings, body)
     try:
         settings_manager.save_settings(merged_settings)
@@ -2043,6 +2093,12 @@ def put_settings(body: dict, background_tasks: BackgroundTasks):
         )
 
     saved_settings = settings_manager.load_settings()
+    if (old_settings.get("fabric", {}).get("show_project_slices", False)
+            != saved_settings.get("fabric", {}).get("show_project_slices", False)):
+        from app.fabric_call_manager import get_call_manager
+        from app import project_slices
+        project_slices.forget_all()
+        get_call_manager().clear("slices:list")
     try:
         settings_manager.apply_env_vars(saved_settings)
     except Exception as exc:
@@ -2064,6 +2120,15 @@ def put_settings(body: dict, background_tasks: BackgroundTasks):
     # Propagate AI config changes to all tool workspaces in the background
     from app.routes.ai_terminal import propagate_ai_configs
     background_tasks.add_task(propagate_ai_configs)
+
+    # The command-approval toggle lives in the generated harness configs
+    # (opencode.json, Pi permission config, ~/.claude/settings.json,
+    # ~/.codex/config.toml, Goose config.yaml), which only the harness
+    # generator rewrites; propagate_ai_configs does not touch them.
+    if settings_manager.harness_command_approval_from(
+        old_settings.get("ai")
+    ) != settings_manager.harness_command_approval_from(saved_settings.get("ai")):
+        background_tasks.add_task(_resync_harnesses_after_approval_change)
 
     # Mask secrets in the response, matching GET /api/settings — never echo real
     # API keys/passwords back over the wire.

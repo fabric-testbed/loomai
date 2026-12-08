@@ -1,0 +1,35 @@
+# Overlay merged on top of otel-collector-config.yaml when
+# observability.remote.endpoint is set (collector loads both with --config).
+# Sends traces and metrics over OTLP/HTTP to a remote receiver that requires a
+# bearer token, e.g. an nginx route in front of Tempo and Prometheus's native
+# OTLP receiver. The allowlist processors in the base config still apply.
+# Lists replace (not merge), so the pipelines repeat what they keep.
+receivers:
+  # The hub's aggregate usage gauges (GET /hub/metrics); a remote Prometheus
+  # cannot reach the hub inside the cluster, so the collector forwards them.
+  prometheus/hub:
+    config:
+      scrape_configs:
+        - job_name: loomai-hub
+          scrape_interval: 60s
+          metrics_path: /hub/metrics
+          static_configs:
+            - targets: ["${env:LOOMAI_HUB_METRICS_TARGET}"]
+
+exporters:
+  otlphttp/remote:
+    endpoint: ${env:OTEL_REMOTE_ENDPOINT}
+    headers:
+      Authorization: "Bearer ${env:OTEL_REMOTE_TOKEN}"
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 120s
+
+service:
+  pipelines:
+    traces:
+      exporters: [otlphttp/remote, spanmetrics]
+    metrics:
+      receivers: [otlp, spanmetrics, prometheus/hub]
+      exporters: [otlphttp/remote, prometheus]

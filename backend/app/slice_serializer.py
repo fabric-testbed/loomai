@@ -9,6 +9,8 @@ from __future__ import annotations
 import copy
 from typing import Any
 
+from app.failure_explainer import explain as explain_failure
+
 
 def _safe(fn, default=""):
     """Call fn(), return default on any exception."""
@@ -346,11 +348,51 @@ def serialize_node(node, *, context: _SerializationContext | None = None) -> dic
         "management_ip": _safe(node.get_management_ip),
         "reservation_state": _safe(lambda: str(node.get_reservation_state())),
         "error_message": error_message,
+        "error_explanation": explain_failure(error_message, "slice", include_raw=False) if error_message else None,
         "username": _safe(node.get_username),
         "user_data": user_data,
         "components": components,
         "interfaces": interfaces,
     }
+
+
+
+_EXT_V4_NET_TYPES = ("FABNetv4Ext", "IPv4Ext")
+_EXT_V6_NET_TYPES = ("FABNetv6Ext", "IPv6Ext")
+
+
+def _label_public_ips(net_type: str, labels: Any) -> list[str]:
+    """Public IPs held by a FABNetv4Ext/FABNetv6Ext service (FIM labels).
+
+    Empty for every other network type: only Ext services carry addresses
+    that were requested with ``make_ip_publicly_routable()``.
+    """
+    if net_type in _EXT_V4_NET_TYPES:
+        raw = _value(labels, "ipv4", None)
+    elif net_type in _EXT_V6_NET_TYPES:
+        raw = _value(labels, "ipv6", None)
+    else:
+        return []
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    try:
+        return [str(ip) for ip in raw if ip]
+    except TypeError:
+        return []
+
+
+def _fablib_public_ips(net: Any, net_type: str) -> list[str]:
+    if net_type not in _EXT_V4_NET_TYPES and net_type not in _EXT_V6_NET_TYPES:
+        return []
+    getter = getattr(net, "get_public_ips", None)
+    if not callable(getter):
+        return []
+    try:
+        return [str(ip) for ip in (getter() or [])]
+    except Exception:
+        return []
 
 
 def _serialize_network_from_topology(
@@ -375,6 +417,13 @@ def _serialize_network_from_topology(
     if not subnet and isinstance(subnet_data, dict):
         subnet = subnet_data.get("subnet", "")
     gateway = _value(net, "gateway", "")
+    # FIM models an L3 gateway as an object (address + subnet) whose str() is
+    # a description, not an address.
+    gateway_addr = _value(gateway, "gateway", None)
+    if gateway_addr:
+        if not subnet:
+            subnet = _value(gateway, "subnet", "")
+        gateway = gateway_addr
 
     interfaces = [
         _copy_interface_data(context.interface_cache[iface_name], net_name)
@@ -388,6 +437,7 @@ def _serialize_network_from_topology(
         "layer": layer,
         "subnet": str(subnet) if subnet else "",
         "gateway": str(gateway) if gateway else "",
+        "public_ips": _label_public_ips(net_type, _value(net, "labels", None)),
         "interfaces": interfaces,
     }
 
@@ -408,6 +458,7 @@ def serialize_network(net, *, context: _SerializationContext | None = None) -> d
         "layer": layer,
         "subnet": _safe(lambda: str(net.get_subnet()) if net.get_subnet() else ""),
         "gateway": _safe(lambda: str(net.get_gateway()) if net.get_gateway() else ""),
+        "public_ips": _fablib_public_ips(net, net_type),
         "interfaces": interfaces,
     }
 
@@ -533,6 +584,7 @@ def slice_to_dict(slice_obj) -> dict[str, Any]:
                 error_messages.append({
                     "sliver": sliver_name,
                     "message": str(notice),
+                    "explanation": explain_failure(str(notice), "slice", include_raw=False),
                 })
     except Exception:
         pass

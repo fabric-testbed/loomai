@@ -20,7 +20,7 @@ from app.culler.idle_culler import start_culler, stop_culler
 from app.proxy.reconciler import ensure_route, start_reconciler, stop_reconciler
 from app.db.session import async_session_maker, init_db
 from app.proxy.chp_client import add_route
-from app.routes import admin, auth_check, health, login, spawn
+from app.routes import activity, admin, archive_api, auth_check, health, login, metrics, spawn
 
 logging.basicConfig(
     level=logging.INFO,
@@ -72,6 +72,11 @@ async def lifespan(app: FastAPI):
     logger.info("LoomAI Hub shutting down")
     stop_culler()
     stop_reconciler()
+    try:
+        from app.spawner.kubespawner import close_k8s_client
+        await close_k8s_client()
+    except Exception:
+        logger.warning("closing the Kubernetes client failed", exc_info=True)
 
 
 app = FastAPI(
@@ -91,6 +96,9 @@ app.include_router(auth_check.router)
 app.include_router(login.router)
 app.include_router(spawn.router)
 app.include_router(admin.router)
+app.include_router(archive_api.router)
+app.include_router(activity.router)
+app.include_router(metrics.router)
 
 # Root redirect → login
 @app.get("/")

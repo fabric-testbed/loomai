@@ -9,7 +9,7 @@
  * (e.g. tab switch, view change) and refreshes the xterm.js canvas.
  */
 import React, { useRef, useEffect } from 'react';
-import { createTerminalSession } from '../utils/terminalStore';
+import { createTerminalSession, grantTerminalFocus } from '../utils/terminalStore';
 import type { TerminalSession } from '../utils/terminalStore';
 
 interface TerminalHostProps {
@@ -87,13 +87,13 @@ export default React.memo(function TerminalHost({
     host.appendChild(session.containerEl);
 
     // Refit after a frame so dimensions are correct
-    requestAnimationFrame(() => refitSession(session));
+    requestAnimationFrame(() => { refitSession(session); grantTerminalFocus(sessionId); });
 
     // Watch for visibility changes (tab switches, view changes)
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries[0]?.isIntersecting && sessionRef.current) {
-          requestAnimationFrame(() => refitSession(sessionRef.current!));
+          requestAnimationFrame(() => { refitSession(sessionRef.current!); grantTerminalFocus(sessionId); });
         }
       },
       { threshold: 0.1 },

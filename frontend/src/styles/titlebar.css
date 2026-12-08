@@ -1,11 +1,14 @@
 /* Title bar */
 .title-bar {
-  background: linear-gradient(135deg, #1c2e4a, #27aae1);
+  /* Darker, flatter than the old 135deg navy-to-cyan sweep so the bright
+     Ask LoomAI pill (#27aae1) stays the most visible control at either end. */
+  background: linear-gradient(90deg, #1c2e4a, #1f4f73);
   color: white;
-  padding: 8px 16px;
+  padding: 0 16px;
+  min-height: 48px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 16px;
   flex-shrink: 0;
   font-family: 'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
   border-radius: 0;
@@ -59,53 +62,174 @@
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+  margin-left: auto;
 }
 
-/* ── Pill selector (shared by View + Project) ── */
-.title-pill-wrapper {
-  position: relative;
-}
-
-.title-pill {
+/* ── View tabs ── */
+.title-tabs {
   display: flex;
+  align-items: stretch;
+  align-self: stretch;
+  flex-wrap: wrap;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.title-tab {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
-  background: rgba(255, 255, 255, 0.1);
-  color: white;
-  padding: 4px 10px 4px 10px;
-  border-radius: 20px;
-  font-size: 12px;
+  gap: 4px;
+  background: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+  box-shadow: none;
+  color: #d6e4f0;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.2;
+  padding: 12px 12px 11px;
   cursor: pointer;
-  transition: background 0.15s, border-color 0.15s;
-  box-shadow: none;
+  text-decoration: none;
   white-space: nowrap;
-  line-height: 1.4;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
-.title-pill:hover {
-  background: rgba(255, 255, 255, 0.2);
-  border-color: rgba(255, 255, 255, 0.35);
+.title-tab:hover,
+.title-tab.open {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.08);
   box-shadow: none;
 }
-
-.title-pill-label {
-  font-size: 10px;
+.title-tab.active {
+  color: #ffffff;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.6px;
-  opacity: 0.55;
-  margin-right: 2px;
+  border-bottom-color: #4cc4f0;
 }
-
-.title-pill-value {
-  font-weight: 600;
+.title-tab:focus-visible,
+.title-ask-btn:focus-visible,
+.title-ask-caret:focus-visible,
+.title-user-pill-btn:focus-visible {
+  outline: 2px solid #ffffff;
+  outline-offset: -2px;
+}
+.title-tab-caret {
   font-size: 12px;
+  opacity: 0.85;
+}
+.title-tab-menu-wrapper {
+  position: relative;
+  display: flex;
+}
+.title-pill-dropdown.title-tab-menu {
+  left: 0;
+  right: auto;
+  top: 100%;
+  /* Size to the widest row (label + hint) so nothing is clipped. */
+  width: max-content;
+  min-width: 300px;
+  max-width: calc(100vw - 32px);
+}
+.title-tab-menu .title-pill-option:focus-visible {
+  outline: 2px solid var(--fabric-primary, #1f6a8c);
+  outline-offset: -2px;
+}
+.title-menu-heading {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fabric-text-muted, #5b6e85);
+  padding: 8px 12px 4px;
+  user-select: none;
+}
+.title-menu-divider {
+  height: 1px;
+  background: var(--fabric-border-solid, #edf1f5);
+  margin: 4px 6px;
+}
+[data-theme="dark"] .title-menu-divider {
+  background: rgba(255, 255, 255, 0.1);
+}
+.title-facility-label {
+  flex-shrink: 0;
+}
+.title-facility-hint {
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--fabric-text-muted, #5b6e85);
+  white-space: nowrap;
+}
+.title-pill-option.title-menu-link {
+  font-weight: 600;
+  color: var(--fabric-primary, #1f6a8c);
+}
+.title-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-.title-pill-arrow {
-  font-size: 9px;
-  opacity: 0.6;
-  margin-left: 2px;
+/* ── Ask LoomAI (brightest control in the bar) + AI tools caret ── */
+.title-ask-wrapper {
+  position: relative;
+  display: inline-flex;
+  align-items: stretch;
+  border-radius: 18px;
+  box-shadow: 0 0 0 3px rgba(76, 196, 240, 0.25);
+}
+.title-ask-btn,
+.title-ask-caret {
+  display: inline-flex;
+  align-items: center;
+  background: #27aae1;
+  color: #0f1b2d;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+  box-shadow: none;
+  transition: background 0.12s;
+}
+.title-ask-btn {
+  gap: 8px;
+  padding: 7px 16px 7px 12px;
+  min-height: 36px;
+  border-radius: 18px;
+  font-size: 14px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.title-ask-btn.has-caret {
+  border-radius: 18px 0 0 18px;
+  padding-right: 12px;
+}
+.title-ask-caret {
+  padding: 0 10px 0 8px;
+  border-radius: 0 18px 18px 0;
+  border-left: 1px solid rgba(15, 27, 45, 0.25);
+  font-size: 13px;
+}
+.title-ask-btn:hover,
+.title-ask-caret:hover,
+.title-ask-caret.open {
+  background: #4cc4f0;
+  box-shadow: none;
+}
+.title-ask-btn[aria-pressed="true"] {
+  background: #4cc4f0;
+}
+.title-pill-dropdown.title-ai-menu {
+  min-width: 250px;
+  max-height: calc(100vh - 80px);
+  overflow-y: auto;
 }
 
 /* ── Dropdown ── */
@@ -228,20 +352,18 @@
   color: #fbbf24;
 }
 
-/* ── Hub-disabled AI tools ── */
-.title-pill-option.hub-disabled {
-  opacity: 0.45;
-  cursor: default;
+/* ── Hosted hub: coding agents that only run locally, folded into one note ── */
+.title-pill-option.title-pill-option-note {
+  opacity: 0.7;
+  font-size: 0.92em;
+  text-decoration: none;
+  color: inherit;
 }
 
-.title-pill-ai-tag.local-only {
-  background: rgba(128, 128, 128, 0.15);
-  color: #888;
-}
-
-[data-theme="dark"] .title-pill-ai-tag.local-only {
-  background: rgba(128, 128, 128, 0.2);
-  color: #aaa;
+/* Links styled as account-menu items */
+a.title-user-menu-item {
+  text-decoration: none;
+  color: inherit;
 }
 
 /* ── Icon buttons (settings, theme toggle) ── */
@@ -663,17 +785,86 @@
   background: rgba(255, 255, 255, 0.08);
 }
 
+/* ── Account menu header (name, email, token state) ── */
+.title-user-menu-header {
+  padding: 8px 12px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+  max-width: 280px;
+}
+[data-theme="dark"] .title-user-menu-header {
+  border-bottom-color: rgba(255, 255, 255, 0.1);
+}
+.title-user-menu-name {
+  font-weight: 600;
+  font-size: 13px;
+}
+.title-user-menu-meta {
+  margin-top: 2px;
+  font-size: 12px;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.title-user-menu-token.title-token-active { color: #1d7a4a; background: none; }
+.title-user-menu-token.title-token-expired { color: #c2410c; background: none; }
+.title-user-menu-token.title-token-none { color: inherit; background: none; }
+[data-theme="dark"] .title-user-menu-token.title-token-active { color: #4ade80; }
+[data-theme="dark"] .title-user-menu-token.title-token-expired { color: #fdba74; }
+
 /* ── Responsive ── */
-@media (max-width: 800px) {
+@media (max-width: 1000px) {
   .title-bar {
     flex-wrap: wrap;
+    row-gap: 0;
+    padding-top: 6px;
+  }
+  /* Tabs drop to their own full-width row under brand + actions. */
+  .title-tabs {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .title-tab {
+    padding: 9px 10px 8px;
+  }
+}
+@media (max-width: 520px) {
+  .title-bar {
+    padding-left: 12px;
+    padding-right: 12px;
     gap: 8px;
   }
-  .title-bar .title-right {
-    flex-wrap: wrap;
-    gap: 8px;
+  .title-bar .title-version {
+    display: none;
   }
-  .title-bar .title-text {
-    font-size: 14px;
+  .title-tab {
+    font-size: 13px;
+    padding: 8px 8px 7px;
+  }
+  .title-ask-btn {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+  .title-ask-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+  }
+  /* Anchor the Facilities menu to the full-width tab row, not the tab, so
+     it cannot run off the right edge. */
+  .title-tabs {
+    position: relative;
+  }
+  .title-tab-menu-wrapper {
+    position: static;
+  }
+  .title-pill-dropdown.title-tab-menu {
+    left: 0;
+    right: 0;
+    min-width: 0;
   }
 }

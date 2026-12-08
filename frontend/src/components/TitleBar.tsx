@@ -7,6 +7,7 @@ import { VERSION } from '../version';
 import { checkForUpdate } from '../api/client';
 import { assetUrl } from '../utils/assetUrl';
 import type { UpdateInfo } from '../types/fabric';
+import SparklesIcon from './SparklesIcon';
 
 interface AiToolInfo {
   id: string;
@@ -23,7 +24,17 @@ interface TitleBarProps {
   onViewChange: (view: TopView) => void;
   onOpenSettings: () => void;
   onOpenHelp: () => void;
+  /** Starts the onboarding tour ("Take a tour" in the account menu). */
+  onStartTour?: () => void;
+  /** Opens Configure on the section that holds the conversation-sharing opt-in. */
+  onOpenPrivacy?: () => void;
+  /** Opens Configure on the section where Chameleon, SPHERE, and federated slices are enabled. */
+  onOpenFacilitySettings?: () => void;
   onGoHome: () => void;
+  /** Opens (or hides) the LoomAI assistant panel. */
+  onAskLoomAI?: () => void;
+  /** Whether the assistant panel is showing; drives aria-pressed on Ask LoomAI. */
+  assistantOpen?: boolean;
   aiTools?: AiToolInfo[];
   selectedAiTool?: string | null;
   chameleonEnabled?: boolean;
@@ -58,14 +69,49 @@ keywords = {FABRIC testbed, network experimentation, graphical user interface, A
 series = {PEARC '26}
 }`;
 
-const VIEWS: Array<{ key: TopView; label: string; icon: string; desc: string; requiresChameleon?: boolean; requiresFederated?: boolean; requiresSphere?: boolean }> = [
-  { key: 'slices', label: 'Federated Slice', icon: '__federated_icon__', desc: 'Federated Slice — build, monitor, transfer files, and launch apps', requiresFederated: true },
-  { key: 'infrastructure', label: 'FABRIC', icon: '__fabric_logo__', desc: 'FABRIC — testbed slices, resources, and availability' },
-  { key: 'chameleon', label: 'Chameleon', icon: '__chameleon_logo__', desc: 'Chameleon Cloud — leases, instances, and bare-metal resources', requiresChameleon: true },
-  { key: 'sphere', label: 'SPHERE', icon: '__sphere_logo__', desc: 'SPHERE (MergeTB) — realizations and topology', requiresSphere: true },
-  { key: 'artifacts', label: 'Marketplace', icon: '__marketplace_icon__', desc: 'Marketplace — browse, publish, and download experiment artifacts' },
-  { key: 'jupyter', label: 'JupyterLab', icon: '__jupyter_logo__', desc: 'JupyterLab — interactive notebooks' },
+/** A top-level tab that switches the main view. JupyterLab is a link, not a view. */
+const TABS: Array<{ key: TopView; label: string; desc: string }> = [
+  { key: 'landing', label: 'Home', desc: 'Home — quick-start cards, setup, and guided tours' },
+  { key: 'infrastructure', label: 'FABRIC', desc: 'FABRIC — testbed slices, resources, and availability' },
+  { key: 'artifacts', label: 'Marketplace', desc: 'Marketplace — browse, publish, and download experiment artifacts' },
 ];
+
+type FacilityFlag = 'chameleonEnabled' | 'sphereEnabled' | 'federatedEnabled';
+
+/**
+ * Entries under the Facilities tab. Adding a facility is one entry here plus
+ * its enable flag: the tab, the menu, and the active-state label follow.
+ * `group: 'facility'` entries list first; `group: 'federated'` entries list
+ * after a divider (they span facilities rather than being one).
+ */
+const FACILITIES: Array<{
+  key: TopView;
+  label: string;
+  /** Shown on the tab itself while this view is active ("Chameleon ▾"). */
+  tabLabel: string;
+  hint: string;
+  icon: string;
+  group: 'facility' | 'federated';
+  flag: FacilityFlag;
+}> = [
+  { key: 'chameleon', label: 'Chameleon Cloud', tabLabel: 'Chameleon', hint: 'leases, bare metal', icon: '__chameleon_logo__', group: 'facility', flag: 'chameleonEnabled' },
+  { key: 'sphere', label: 'SPHERE', tabLabel: 'SPHERE', hint: 'realizations', icon: '__sphere_logo__', group: 'facility', flag: 'sphereEnabled' },
+  { key: 'slices', label: 'Federated slices', tabLabel: 'Federated', hint: 'across facilities', icon: '__federated_icon__', group: 'federated', flag: 'federatedEnabled' },
+];
+
+/** Move focus between a menu's items with the arrow keys, Home and End. */
+function handleMenuArrowKeys(e: React.KeyboardEvent<HTMLElement>) {
+  if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+  const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+  if (!items.length) return;
+  e.preventDefault();
+  const i = items.indexOf(document.activeElement as HTMLElement);
+  let next = 0;
+  if (e.key === 'ArrowDown') next = i < 0 ? 0 : (i + 1) % items.length;
+  else if (e.key === 'ArrowUp') next = i <= 0 ? items.length - 1 : i - 1;
+  else if (e.key === 'End') next = items.length - 1;
+  items[next].focus();
+}
 
 function ViewIcon({ icon, size = 12, dark }: { icon: string; size?: number; dark?: boolean }) {
   if (icon === '__fabric_logo__') {
@@ -103,9 +149,10 @@ function ViewIcon({ icon, size = 12, dark }: { icon: string; size?: number; dark
   return <>{icon}</>;
 }
 
-export default React.memo(function TitleBar({ dark, currentView, onToggleDark, onViewChange, onOpenSettings, onOpenHelp, onGoHome, aiTools, selectedAiTool, onLaunchAiTool, chameleonEnabled, sphereEnabled, federatedEnabled, hasToken, tokenExpired, userEmail, userName, onLogout }: TitleBarProps) {
+export default React.memo(function TitleBar({ dark, currentView, onToggleDark, onViewChange, onOpenSettings, onOpenHelp, onStartTour, onOpenPrivacy, onOpenFacilitySettings, onGoHome, onAskLoomAI, assistantOpen, aiTools, selectedAiTool, onLaunchAiTool, chameleonEnabled, sphereEnabled, federatedEnabled, hasToken, tokenExpired, userEmail, userName, onLogout }: TitleBarProps) {
   const isHubMode = typeof window !== 'undefined' && !!(window as any).__LOOMAI_BASE_PATH;
-  const [viewOpen, setViewOpen] = useState(false);
+  const [facilitiesOpen, setFacilitiesOpen] = useState(false);
+  const [aiMenuOpen, setAiMenuOpen] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [copiedPull, setCopiedPull] = useState(false);
@@ -114,14 +161,26 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
   const [logoutConfirm, setLogoutConfirm] = useState(false);
   const [citeOpen, setCiteOpen] = useState(false);
   const [copiedCite, setCopiedCite] = useState(false);
-  const viewRef = useRef<HTMLDivElement>(null);
+  const facilitiesRef = useRef<HTMLDivElement>(null);
+  const aiMenuRef = useRef<HTMLDivElement>(null);
   const updateRef = useRef<HTMLDivElement>(null);
   const userMenuRef = useRef<HTMLDivElement>(null);
   const citeModalRef = useRef<HTMLDivElement>(null);
 
-  // Show the selected AI tool name in the pill when an AI view is active
-  const activeAiTool = aiTools?.find((t) => t.id === selectedAiTool);
-  const activeView = VIEWS.find((v) => v.key === currentView);
+  const facilityFlags: Record<FacilityFlag, boolean> = {
+    chameleonEnabled: !!chameleonEnabled,
+    sphereEnabled: !!sphereEnabled,
+    federatedEnabled: !!federatedEnabled,
+  };
+  const enabledFacilities = FACILITIES.filter((f) => facilityFlags[f.flag]);
+  const facilityEntries = enabledFacilities.filter((f) => f.group === 'facility');
+  const federatedEntries = enabledFacilities.filter((f) => f.group === 'federated');
+  const activeFacility = FACILITIES.find((f) => f.key === currentView);
+
+  // On the hosted hub only the LoomAI assistant runs; the coding agents are
+  // folded into one "run LoomAI locally" note (PR #145).
+  const menuAiTools = (aiTools || []).filter((tool) => !isHubMode || tool.id === 'loomai');
+  const localOnlyTools = isHubMode ? (aiTools || []).filter((tool) => tool.id !== 'loomai') : [];
 
   // Check for updates on mount
   useEffect(() => {
@@ -131,7 +190,8 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
   // Close dropdowns on outside click
   useEffect(() => {
     const handler = (e: MouseEvent) => {
-      if (viewRef.current && !viewRef.current.contains(e.target as Node)) setViewOpen(false);
+      if (facilitiesRef.current && !facilitiesRef.current.contains(e.target as Node)) setFacilitiesOpen(false);
+      if (aiMenuRef.current && !aiMenuRef.current.contains(e.target as Node)) setAiMenuOpen(false);
       if (updateRef.current && !updateRef.current.contains(e.target as Node)) setUpdateOpen(false);
       if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
         setUserMenuOpen(false);
@@ -142,49 +202,57 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
     return () => document.removeEventListener('mousedown', handler);
   }, []);
 
-  // Citation dialog keyboard support: Escape closes, focus moves into the
-  // dialog on open, and Tab cycles within it (the portal renders outside the
-  // title bar, so without this Tab would land behind the overlay).
+  // Escape closes whichever title-bar menu is open and returns focus to the
+  // control that opened it (the Cite dialog has its own Escape handling).
+  const anyMenuOpen = facilitiesOpen || aiMenuOpen || userMenuOpen || updateOpen;
   useEffect(() => {
-    if (!citeOpen) return;
-    const prevFocus = document.activeElement as HTMLElement | null;
-    citeModalRef.current?.querySelector<HTMLElement>('button.primary')?.focus();
+    if (!anyMenuOpen) return;
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setCiteOpen(false);
-        return;
-      }
-      if (e.key !== 'Tab' || !citeModalRef.current) return;
-      const focusables = citeModalRef.current.querySelectorAll<HTMLElement>(
-        'a[href], button:not(:disabled), [tabindex]:not([tabindex="-1"])'
-      );
-      if (!focusables.length) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement;
-      if (!citeModalRef.current.contains(active)) {
-        e.preventDefault();
-        first.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-      } else if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      }
+      if (e.key !== 'Escape') return;
+      const owner = [facilitiesRef, aiMenuRef, userMenuRef, updateRef]
+        .map((r) => r.current)
+        .find((el) => el && el.contains(document.activeElement));
+      setFacilitiesOpen(false);
+      setAiMenuOpen(false);
+      setUserMenuOpen(false);
+      setLogoutConfirm(false);
+      setUpdateOpen(false);
+      (owner?.querySelector<HTMLElement>('[aria-haspopup]') ?? owner?.querySelector<HTMLElement>('button'))?.focus();
     };
     document.addEventListener('keydown', handler);
-    return () => {
-      document.removeEventListener('keydown', handler);
-      // The menu item that opened the dialog unmounts with the dropdown, so
-      // prevFocus is usually document.body — fall back to the user pill.
-      const restore =
-        prevFocus && prevFocus.isConnected && prevFocus !== document.body
-          ? prevFocus
-          : userMenuRef.current?.querySelector<HTMLElement>('.title-user-pill-btn');
-      restore?.focus();
-    };
-  }, [citeOpen]);
+    return () => document.removeEventListener('keydown', handler);
+  }, [anyMenuOpen]);
+
+  // Opening a menu from the keyboard moves focus to its first item.
+  useEffect(() => {
+    if (facilitiesOpen) facilitiesRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [facilitiesOpen]);
+  useEffect(() => {
+    if (aiMenuOpen) aiMenuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [aiMenuOpen]);
+
+  const tokenText = hasToken && !tokenExpired ? 'Active' : tokenExpired ? 'Expired' : 'No Token';
+  const tokenClass = hasToken && !tokenExpired ? 'title-token-active' : tokenExpired ? 'title-token-expired' : 'title-token-none';
+  const tokenStatus = <span className={`title-token-status ${tokenClass}`}>{tokenText}</span>;
+
+  const renderFacilityItem = (f: (typeof FACILITIES)[number]) => {
+    const active = currentView === f.key;
+    return (
+      <button
+        key={f.key}
+        type="button"
+        role="menuitem"
+        className={`title-pill-option title-facility-item${active ? ' active' : ''}`}
+        aria-current={active ? 'page' : undefined}
+        onClick={() => { setFacilitiesOpen(false); onViewChange(f.key); }}
+        data-testid={`titlebar-facility-${f.key}`}
+      >
+        <span className="title-pill-option-icon"><ViewIcon icon={f.icon} size={14} dark={dark} /></span>
+        <span className="title-facility-label">{f.label}</span>
+        <span className="title-facility-hint">{f.hint}</span>
+      </button>
+    );
+  };
 
   const handleVersionClick = () => {
     setUpdateOpen(!updateOpen);
@@ -218,6 +286,7 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
     const clean = v.replace(/^v/, '');
     return clean.startsWith('0.') ? `${clean} (beta)` : clean;
   };
+
 
   return (
     <div className="title-bar">
@@ -296,85 +365,179 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
           )}
         </div>
       </div>
-      <div className="title-right">
-        {/* View selector pill */}
-        <div className="title-pill-wrapper" ref={viewRef} data-help-id="titlebar.view">
-          <button className="title-pill" onClick={() => setViewOpen(!viewOpen)}>
-            <span className="title-pill-label">View</span>
-            <span className="title-pill-value">
-              {currentView === 'ai' && activeAiTool
-                ? <>{activeAiTool.icon.startsWith('__') ? <ViewIcon icon={activeAiTool.icon} size={12} dark={dark} /> : activeAiTool.icon} {activeAiTool.name}</>
-                : <>{activeView && <ViewIcon icon={activeView.icon} size={12} dark={dark} />} {activeView?.label}</>}
-            </span>
-            <span className="title-pill-arrow">{viewOpen ? '\u25B4' : '\u25BE'}</span>
+      <nav className="title-tabs" aria-label="Views" data-help-id="titlebar.tabs">
+        {TABS.slice(0, 2).map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            className={`title-tab${currentView === t.key ? ' active' : ''}`}
+            aria-current={currentView === t.key ? 'page' : undefined}
+            onClick={() => onViewChange(t.key)}
+            title={t.desc}
+            data-testid={`titlebar-tab-${t.key}`}
+          >
+            {t.label}
           </button>
-          {viewOpen && (
-            <div className="title-pill-dropdown">
-              {VIEWS.filter(v => (!v.requiresChameleon || chameleonEnabled) && (!v.requiresFederated || federatedEnabled) && (!v.requiresSphere || sphereEnabled)).map((v) => {
-                const isJupyter = v.key === 'jupyter';
-                const handleClick = () => {
-                  if (isJupyter) {
-                    const base = (typeof window !== 'undefined' && (window as any).__LOOMAI_BASE_PATH) || '';
-                    window.open(`${base}/jupyter/lab`, '_blank', 'noopener');
-                  } else {
-                    onViewChange(v.key);
-                  }
-                  setViewOpen(false);
-                };
+        ))}
+
+        {enabledFacilities.length > 0 && (
+          <div className="title-tab-menu-wrapper" ref={facilitiesRef} data-help-id="titlebar.facilities">
+            <button
+              type="button"
+              className={`title-tab title-tab-facilities${activeFacility ? ' active' : ''}${facilitiesOpen ? ' open' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={facilitiesOpen}
+              aria-controls="titlebar-facilities-menu"
+              aria-current={activeFacility ? 'page' : undefined}
+              onClick={() => { setFacilitiesOpen(!facilitiesOpen); setAiMenuOpen(false); }}
+              onKeyDown={(e) => { if (e.key === 'ArrowDown' && !facilitiesOpen) { e.preventDefault(); setFacilitiesOpen(true); } }}
+              title="Other facilities and federated slices"
+              data-testid="titlebar-tab-facilities"
+            >
+              {activeFacility ? activeFacility.tabLabel : 'Facilities'}
+              <span className="title-tab-caret" aria-hidden="true">{facilitiesOpen ? '▴' : '▾'}</span>
+            </button>
+            {facilitiesOpen && (
+              <div
+                id="titlebar-facilities-menu"
+                className="title-pill-dropdown title-tab-menu"
+                role="menu"
+                aria-label="Facilities"
+                onKeyDown={handleMenuArrowKeys}
+              >
+                {facilityEntries.length > 0 && (
+                  <div className="title-menu-heading" aria-hidden="true">Enabled facilities</div>
+                )}
+                {facilityEntries.map((f) => renderFacilityItem(f))}
+                {facilityEntries.length > 0 && federatedEntries.length > 0 && (
+                  <div className="title-menu-divider" role="separator" />
+                )}
+                {federatedEntries.map((f) => renderFacilityItem(f))}
+                <div className="title-menu-divider" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="title-pill-option title-menu-link"
+                  onClick={() => { setFacilitiesOpen(false); (onOpenFacilitySettings || onOpenSettings)(); }}
+                  data-testid="titlebar-add-facility"
+                >
+                  Add a facility in Settings
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {TABS.slice(2).map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            className={`title-tab${currentView === t.key ? ' active' : ''}`}
+            aria-current={currentView === t.key ? 'page' : undefined}
+            onClick={() => onViewChange(t.key)}
+            title={t.desc}
+            data-testid={`titlebar-tab-${t.key}`}
+          >
+            {t.label}
+          </button>
+        ))}
+        <a
+          className="title-tab"
+          href={`${(typeof window !== 'undefined' && (window as any).__LOOMAI_BASE_PATH) || ''}/jupyter/lab`}
+          target="_blank"
+          rel="noopener noreferrer"
+          title="JupyterLab — interactive notebooks (opens in a new tab)"
+          data-testid="titlebar-tab-jupyter"
+        >
+          JupyterLab <span aria-hidden="true">{'↗'}</span>
+          <span className="title-sr-only"> (opens in a new tab)</span>
+        </a>
+      </nav>
+
+      <div className="title-right">
+        {/* Ask LoomAI: the most prominent control. The caret beside it lists
+            the AI tools (full-screen LoomAI and the coding agents) that used
+            to live in the View menu. */}
+        <div className="title-ask-wrapper" ref={aiMenuRef} data-help-id="titlebar.ask">
+          <button
+            type="button"
+            className={`title-ask-btn${menuAiTools.length > 0 || localOnlyTools.length > 0 ? ' has-caret' : ''}`}
+            onClick={() => { setAiMenuOpen(false); onAskLoomAI?.(); }}
+            aria-pressed={assistantOpen === undefined ? undefined : assistantOpen}
+            title={assistantOpen ? 'Hide the LoomAI assistant' : 'Ask the LoomAI assistant'}
+            data-testid="titlebar-ask-loomai"
+          >
+            <SparklesIcon size={18} />
+            <span className="title-ask-label">Ask LoomAI</span>
+          </button>
+          {(menuAiTools.length > 0 || localOnlyTools.length > 0) && (
+            <button
+              type="button"
+              className={`title-ask-caret${aiMenuOpen ? ' open' : ''}`}
+              aria-haspopup="menu"
+              aria-expanded={aiMenuOpen}
+              aria-controls="titlebar-ai-tools-menu"
+              aria-label="AI tools"
+              title="AI tools"
+              onClick={() => { setAiMenuOpen(!aiMenuOpen); setFacilitiesOpen(false); }}
+              onKeyDown={(e) => { if (e.key === 'ArrowDown' && !aiMenuOpen) { e.preventDefault(); setAiMenuOpen(true); } }}
+              data-testid="titlebar-ai-tools-toggle"
+            >
+              <span aria-hidden="true">{aiMenuOpen ? '▴' : '▾'}</span>
+            </button>
+          )}
+          {aiMenuOpen && (
+            <div
+              id="titlebar-ai-tools-menu"
+              className="title-pill-dropdown title-ai-menu"
+              role="menu"
+              aria-label="AI tools"
+              onKeyDown={handleMenuArrowKeys}
+            >
+              <div className="title-menu-heading" aria-hidden="true">AI tools</div>
+              {menuAiTools.map((tool) => {
+                const active = currentView === 'ai' && selectedAiTool === tool.id;
                 return (
                   <button
-                    key={v.key}
-                    className={`title-pill-option ${!isJupyter && currentView === v.key ? 'active' : ''}`}
-                    onClick={handleClick}
-                    title={isJupyter ? `${v.desc} (opens in a new tab)` : v.desc}
+                    key={tool.id}
+                    type="button"
+                    role="menuitem"
+                    className={`title-pill-option ${active ? 'active' : ''}`}
+                    aria-current={active ? 'page' : undefined}
+                    onClick={() => { onLaunchAiTool?.(tool.id); setAiMenuOpen(false); }}
                   >
                     <span className="title-pill-option-icon">
-                      <ViewIcon icon={v.icon} size={12} dark={dark} />
+                      {tool.id === 'loomai' ? <SparklesIcon size={14} /> : tool.icon.startsWith('__') ? <ViewIcon icon={tool.icon} size={12} dark={dark} /> : tool.icon}
                     </span>
-                    {v.label}
-                    {isJupyter && <span className="title-pill-check" aria-hidden>{'\u2197'}</span>}
-                    {!isJupyter && currentView === v.key && <span className="title-pill-check">{'\u2713'}</span>}
+                    {tool.id === 'loomai' ? 'LoomAI (full screen)' : tool.name}
+                    <span className={`title-pill-ai-tag ${tool.id === 'claude' ? 'paid' : 'free'}`}>
+                      {tool.id === 'claude' ? 'Paid' : 'Free'}
+                    </span>
                   </button>
                 );
               })}
-              {aiTools && aiTools.length > 0 && (
-                <>
-                  <div className="title-pill-section-header">AI Tools</div>
-                  {aiTools.map((tool) => {
-                    const hubDisabled = isHubMode && tool.id !== 'loomai';
-                    return (
-                    <button
-                      key={tool.id}
-                      className={`title-pill-option ${currentView === 'ai' && selectedAiTool === tool.id ? 'active' : ''}${hubDisabled ? ' hub-disabled' : ''}`}
-                      onClick={hubDisabled ? undefined : () => { onLaunchAiTool?.(tool.id); setViewOpen(false); }}
-                      disabled={hubDisabled}
-                      title={hubDisabled ? 'Install LoomAI locally with Docker to use this tool — github.com/fabric-testbed/loomai' : undefined}
-                    >
-                      <span className="title-pill-option-icon">
-                        {tool.icon.startsWith('__') ? <ViewIcon icon={tool.icon} size={12} dark={dark} /> : tool.icon}
-                      </span>
-                      {tool.name}
-                      {hubDisabled
-                        ? <span className={`title-pill-ai-tag ${tool.id === 'claude' ? 'paid' : 'local-only'}`}>
-                            {tool.id === 'claude' ? 'Paid' : 'Local Only'}
-                          </span>
-                        : <span className={`title-pill-ai-tag ${tool.id === 'claude' ? 'paid' : 'free'}`}>
-                            {tool.id === 'claude' ? 'Paid' : 'Free'}
-                          </span>}
-                      {currentView === 'ai' && selectedAiTool === tool.id && <span className="title-pill-check">{'\u2713'}</span>}
-                    </button>
-                    );
-                  })}
-                </>
+              {localOnlyTools.length > 0 && (
+                <a
+                  role="menuitem"
+                  className="title-pill-option title-pill-option-note"
+                  href="https://github.com/fabric-testbed/loomai"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  data-testid="titlebar-local-tools-note"
+                  title={`Available when you run LoomAI locally with Docker: ${localOnlyTools.map((t) => t.name).join(', ')}`}
+                  onClick={() => setAiMenuOpen(false)}
+                >
+                  <span className="title-pill-option-icon">{'…'}</span>
+                  {localOnlyTools.length} coding agents: run LoomAI locally {'↗'}
+                </a>
               )}
             </div>
           )}
         </div>
 
         {/* User pill -- opens a dropdown with Settings / Help / Theme / Sign out.
-            All title-bar account actions live here so the title bar is not
-            cluttered with tiny circular icons (and the Sign-out action is
-            behind a confirmation, not one click away from the gear). */}
+            The token status stays visible on the pill; name and email move
+            into the menu header. */}
         <div className="title-user-menu-wrapper" ref={userMenuRef}>
           <button
             className={
@@ -384,26 +547,28 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
             }
             onClick={() => { setUserMenuOpen(!userMenuOpen); setLogoutConfirm(false); }}
             title={userName || userEmail || 'Account menu'}
+            aria-haspopup="menu"
+            aria-expanded={userMenuOpen}
             data-help-id="titlebar.user"
           >
-            {hasToken && !tokenExpired ? (
-              <span className="title-token-status title-token-active">Active</span>
-            ) : tokenExpired ? (
-              <span className="title-token-status title-token-expired">Expired</span>
-            ) : (
-              <span className="title-token-status title-token-none">No Token</span>
+            {tokenStatus}
+            {(userName || userEmail) && hasToken && !tokenExpired && (
+              <span className="title-user-avatar" aria-hidden="true">{(userName || userEmail || '').charAt(0).toUpperCase()}</span>
             )}
-            {userEmail && hasToken && !tokenExpired && (
-              <>
-                <span className="title-user-avatar">{(userName || userEmail).charAt(0).toUpperCase()}</span>
-                <span className="title-user-email">{userEmail}</span>
-              </>
-            )}
-            {userEmail && tokenExpired && <span className="title-user-email">{userEmail}</span>}
-            <span className="title-pill-arrow">{userMenuOpen ? '\u25B4' : '\u25BE'}</span>
+            <span className="title-pill-arrow" aria-hidden="true">{userMenuOpen ? '▴' : '▾'}</span>
           </button>
           {userMenuOpen && (
             <div className="title-user-menu">
+              {(userName || userEmail) && (
+                <div className="title-user-menu-header" data-testid="titlebar-account-header">
+                  {userName && <div className="title-user-menu-name">{userName}</div>}
+                  <div className="title-user-menu-meta">
+                    {userEmail && <span className="title-user-menu-email">{userEmail}</span>}
+                    {userEmail && ' · '}
+                    <span className={`title-user-menu-token ${tokenClass}`}>{tokenText}</span>
+                  </div>
+                </div>
+              )}
               <button
                 className="title-user-menu-item"
                 onClick={() => { setUserMenuOpen(false); onOpenSettings(); }}
@@ -418,6 +583,37 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
               >
                 <span className="title-user-menu-icon">?</span> Help
               </button>
+              {onStartTour && (
+                <button
+                  className="title-user-menu-item"
+                  onClick={() => { setUserMenuOpen(false); onStartTour(); }}
+                  data-help-id="titlebar.tour"
+                  data-testid="titlebar-take-tour"
+                >
+                  <span className="title-user-menu-icon">{'\u2728'}</span> Take a tour
+                </button>
+              )}
+              <a
+                className="title-user-menu-item"
+                href="https://learn.fabric-testbed.net/forums/"
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={() => setUserMenuOpen(false)}
+                data-help-id="titlebar.feedback"
+                data-testid="titlebar-feedback"
+              >
+                <span className="title-user-menu-icon">{'\u2709'}</span> Feedback &amp; support {'\u2197'}
+              </a>
+              {onOpenPrivacy && (
+                <button
+                  className="title-user-menu-item"
+                  onClick={() => { setUserMenuOpen(false); onOpenPrivacy(); }}
+                  data-help-id="titlebar.privacy"
+                  data-testid="titlebar-privacy"
+                >
+                  <span className="title-user-menu-icon">{'\u26E8'}</span> Privacy &amp; data
+                </button>
+              )}
               <button
                 className="title-user-menu-item"
                 onClick={() => { setUserMenuOpen(false); setCopiedCite(false); setCiteOpen(true); }}

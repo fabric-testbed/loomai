@@ -64,6 +64,8 @@
 | `slice_registry.py` | Thread-safe persistent JSON registry (`registry.json`). Maps slice names to UUIDs, states, project IDs, archived status. Atomic writes via `.tmp` + `os.replace()`. |
 | `monitoring_manager.py` | Singleton that installs `node_exporter` via Docker on VMs, scrapes Prometheus metrics over SSH every 15s, stores 60-min rolling time-series. Computes CPU%, memory%, load averages, per-interface network byte rates. |
 | `user_context.py` | Manages storage paths and token resolution. Single-user layout under `FABRIC_STORAGE_DIR`. |
+| `failure_explainer.py` | Catalog of regex matchers over FABRIC failure text (orchestrator/broker notices, FABlib SSH errors, boot-config output, weave log tails) → `{category, cause, action, source, matched, raw}`. A cause is never returned without an action; source-specific fallbacks point to the assistant or the FABRIC forum. `slice_serializer` attaches it to each `error_messages[]` entry (`explanation`) and node (`error_explanation`). |
+| `feedback_episodes.py` | "Did the assistant help?" episodes keyed by slice UUID: opened when the user asks the assistant about a failed slice, linked to chat turns by Langfuse trace id, one dismissable question after a quiet period (`LOOMAI_FEEDBACK_PROMPT_DELAY_SECONDS`, default 600; `LOOMAI_FEEDBACK_PROMPTS=0` hides prompts). Stored in `.loomai/feedback_episodes.jsonl`. |
 
 ### Route Modules — Endpoint Reference
 
@@ -156,7 +158,8 @@
 | Method | Path | Description |
 |--------|------|-------------|
 | GET | `/runs` | List all background runs (active + completed) |
-| GET | `/runs/{run_id}/output` | Poll run output (byte-offset incremental) |
+| GET | `/runs/{run_id}` | Run metadata; adds `explanation` (from the log tail) when the run ended in `error`/`interrupted` |
+| GET | `/runs/{run_id}/output` | Poll run output (byte-offset incremental); adds `explanation` on a failed run |
 | POST | `/runs/{run_id}/stop` | Stop a running process |
 | DELETE | `/runs/{run_id}` | Delete run data |
 
@@ -321,7 +324,20 @@ viewable in the console via "View Log".
 |--------|----------|---------|
 | POST | `/api/ai/chat/stream` | Stream AI responses with tool calling (SSE) |
 | POST | `/api/ai/chat/stop` | Stop active chat stream by request ID |
+| POST | `/api/ai/chat/feedback` | Rate a reply: `{message_id, value: 1\|-1\|0, trace_id?, comment?, model?, agent?, conversation_id?}`. Upserted locally (`.loomai/chat_ratings.jsonl`), counted in OTel, forwarded to Langfuse when configured |
+| POST | `/api/ai/chat/giveup` | Tag a stopped/failed turn: `{tag: wrong_direction\|too_slow\|error\|other, reason: stop\|error, request_id}` |
+| GET | `/api/ai/chat/capture-status` | Whether Langfuse is configured and the user opted in |
 | GET | `/api/ai/chat/agents` | List available AI agent personas |
+
+#### Failure Explanations & Feedback Episodes (`routes/failures.py` → `/api`)
+
+| Method | Endpoint | Purpose |
+|--------|----------|---------|
+| POST | `/api/failures/explain` | `{text, source}` → plain-language `{category, cause, action, ...}` for failure text the browser holds (boot-config step output, weave logs). Slice/node errors already carry `explanation` in the serialized slice |
+| POST | `/api/feedback/episodes` | Open (or reuse) the episode for a failed slice: `{slice_id (UUID), slice_name, slice_state, category, source}` |
+| POST | `/api/feedback/episodes/{id}/asked` | Link an assistant turn (`trace_id`) to the episode; resets the prompt delay |
+| GET | `/api/feedback/episodes/pending?session=` | At most one due question (`prompt` or `null`) after the fatigue budget: one per browser session, two dismissals snooze for 7 days (`snoozed_until`) |
+| POST | `/api/feedback/episodes/{id}/answer` | `{answer: fixed\|partly\|no_help\|fixed_myself\|did_not_try\|dismissed, comment?}` (comment ≤ 4000). Once per episode; outcomes go to Langfuse as `ai-help-outcome` (see `docs/LANGFUSE.md`) |
 
 #### MCP Servers (`routes/ai_mcp.py` → `/api/ai/mcp`)
 
@@ -414,7 +430,8 @@ App.tsx (root state orchestration)
 ├── HelpView         — Full-window searchable help with tour launcher
 ├── HelpContextMenu  — Global right-click context help
 ├── GuidedTour       — Interactive step-by-step tour with completion checks
-└── LandingView      — Welcome page with getting-started tour button
+├── ConsentPrompt    — "Help Improve LoomAI" question after the onboarding tour (useOnboarding: once per browser session while ui.show_tour_on_login; GET/PUT /api/settings/onboarding)
+└── LandingView      — Welcome page with getting-started tour button (and the consent card until answered)
 ```
 
 ### State Management
@@ -513,6 +530,25 @@ remove-configuration option. Backend endpoints:
 parity is checked from inside the container with
 `python3 /app/scripts/verify_harness_lifecycle.py --execute`, covering install,
 reset, default uninstall, remove-config uninstall, and reinstall outcomes.
+Command approval (`ai.harness_command_approval`, default `true`, Configure >
+AI Tools > Harnesses > "Ask before coding agents run shell commands") is the
+interim "ask before commands" control: the harnesses share the container with
+the user's FABRIC token. While on, OpenCode's `permission.bash` allow-list
+becomes `ask` (catch-all stays `deny`), Pi's pi-permission-system bash
+catch-all is `ask`, `~/.claude/settings.json` gets `permissions.ask` rules for
+every non-read-only Bash entry of the seeded allow-list, a LoomAI-managed
+`~/.codex/config.toml` gets `approval_policy = "untrusted"`, and Goose
+config.yaml gets `GOOSE_MODE: smart_approve` unless the user chose a mode.
+Aider and Crush already confirm shell commands by default, so nothing changes
+for them. Destructive `ask` rules and `loomai_harness_delete_*` are `ask` in
+both modes; off renders exactly the previous defaults. Because
+`_merge_json_file` lets existing values win, the toggled values are reconciled
+explicitly: on rewrites any LoomAI-owned key holding either generated value
+(fail safe); off reverts a key only if it still holds what LoomAI last wrote
+(per-harness state in `.loomai/harness-defaults/command-approval.json`). Values
+matching neither, reshaped blocks, and extra user rules are preserved.
+`PUT /api/settings` re-syncs every harness when the value changes, and the
+accessor `settings_manager.get_harness_command_approval()` fails safe to `true`.
 OpenAPI MCP metatools are opt-in via `ai.harnesses.mcp_metatools`; when enabled,
 `loomai-harness` adds read-only `list-endpoints` and `describe-endpoint`.
 Weak-model evidence-closure hints (FC18-1): when
@@ -684,6 +720,7 @@ FABRIC_STORAGE_DIR (/home/fabric/work)
 │   ├── session_secret           Terminal-ticket / cookie signing secret (0600)
 │   ├── password_hash            Standalone-auth password
 │   ├── user_registry.json       Multi-user mode only
+│   ├── feedback_episodes.jsonl  "Did the assistant help?" episodes (feedback_episodes.py)
 │   ├── users/{uuid}/            Multi-user mode: that user's fabric_config/, my_artifacts/, my_slices/, .loomai/
 │   └── migrations/              One-time migration markers
 ├── .artifact-originals/{uuid}/  Pristine copy of each marketplace artifact for diffing
@@ -1022,6 +1059,38 @@ All FABlib read calls go through `FabricCallManager` (`backend/app/fabric_call_m
 | `FABRIC_STORAGE_DIR` | `/home/fabric/work` | Persistent storage root |
 | `FABRIC_PROJECT_ID` | (from fabric_rc) | Active FABRIC project UUID |
 | `WEBGUI_BASE_URL` | `http://localhost:3000` | OAuth callback redirect base |
+| `LOOMAI_SECRET_KEY` | (unset) | Master secret for encrypting `settings.json` secrets at rest (see below) |
+| `LOOMAI_SECRET_KEY_FILE` | (unset) | Path to a file holding the master secret; used when `LOOMAI_SECRET_KEY` is unset |
+
+### Secrets at rest in settings.json
+
+`backend/app/secretbox.py` encrypts the secret fields of `settings.json` when a
+master secret is configured. The field list is
+`settings_manager.iter_secret_fields()`: `ai.fabric_api_key`, `ai.nrp_api_key`,
+`ai.custom_providers[].api_key`, `ai.langfuse.secret_key`,
+`chameleon.password_auth.password`, `chameleon.sites.*.app_credential_secret` /
+`password`, `sphere.password`, `sphere.token`. The same list drives masking in
+`GET/PUT /api/settings`, so the API never returns these values.
+
+- **Where it happens**: only at the file boundary. `_read_settings_json()`
+  decrypts and `_write_settings_json()` encrypts, so every in-memory settings
+  dict, accessor (`get_fabric_api_key()`, `get_custom_providers()`, ...),
+  `apply_env_vars()`, `generate_fabric_rc()` and harness config generation see
+  plaintext, and derived files never contain `enc:v1:` blobs.
+- **Format and migration**: encrypted values are `enc:v1:<Fernet token>`, keyed
+  by HKDF-SHA256 of the master secret. Plaintext and encrypted values coexist;
+  plaintext is encrypted on the next write of the file.
+- **Fail-open**: with no master secret (local dev, docker compose) values stay
+  plaintext and one warning is logged.
+- **Wrong or missing key**: an encrypted value reads as `""`, an error is logged
+  once, and startup continues. Saves keep the stored ciphertext for such fields
+  unless the user enters a new value.
+- **Scope**: protects against leaks of the volume (snapshots, backups, archives),
+  not against code running in the user's container, which has the master secret
+  in its environment. Other files on the volume (`fabric_rc`, `id_token.json`,
+  SSH keys, some harness configs) still hold credentials in plaintext. Hub
+  deployments inject the secret from a Kubernetes Secret via `secrets.atRest`
+  (see `docs/KUBERNETES.md`).
 
 ### fabric_rc
 

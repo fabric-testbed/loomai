@@ -82,17 +82,8 @@ def _default_terminal_cwd() -> str:
 
 def _lookup_node_ssh(slice_name: str, node_name: str) -> tuple[str, str]:
     """Resolve (management_ip, username) for a FABRIC node via FABlib (blocking)."""
-    fablib = get_fablib()
-    from app.slice_registry import get_slice_uuid
-    uuid = get_slice_uuid(slice_name)
-    slice_obj = None
-    if uuid:
-        try:
-            slice_obj = fablib.get_slice(slice_id=uuid)
-        except Exception:
-            slice_obj = None
-    if slice_obj is None:
-        slice_obj = fablib.get_slice(slice_name)
+    from app.project_slices import lookup_fabric_slice
+    slice_obj = lookup_fabric_slice(get_fablib(), slice_name, allow_shared=True)
     node = slice_obj.get_node(node_name)
     return str(node.get_management_ip()), node.get_username()
 
@@ -880,15 +871,9 @@ async def terminal_ws(websocket: WebSocket, slice_name: str, node_name: str):
         # Step 1: Look up the node
         await websocket.send_text(f"[terminal] Looking up node '{node_name}' in slice '{slice_name}'...\r\n")
         fablib = get_fablib()
-        from app.slice_registry import get_slice_uuid
-        uuid = get_slice_uuid(slice_name)
-        if uuid:
-            try:
-                slice_obj = await loop.run_in_executor(None, lambda: fablib.get_slice(slice_id=uuid))
-            except Exception:
-                slice_obj = await loop.run_in_executor(None, fablib.get_slice, slice_name)
-        else:
-            slice_obj = await loop.run_in_executor(None, fablib.get_slice, slice_name)
+        from app.project_slices import lookup_fabric_slice
+        slice_obj = await loop.run_in_executor(
+            None, lambda: lookup_fabric_slice(fablib, slice_name, allow_shared=True))
         node_obj = await loop.run_in_executor(None, slice_obj.get_node, node_name)
         management_ip = str(node_obj.get_management_ip())
         username = node_obj.get_username()
@@ -923,6 +908,10 @@ async def terminal_ws(websocket: WebSocket, slice_name: str, node_name: str):
     except Exception as e:
         logger.exception("SSH connection failed")
         await websocket.send_text(f"\r\n\x1b[31m[terminal] SSH connection failed: {e}\x1b[0m\r\n")
+        from app.project_slices import ssh_failure_hint
+        hint = ssh_failure_hint(slice_name, e)
+        if hint:
+            await websocket.send_text(f"\x1b[33m[terminal] {hint}\x1b[0m\r\n")
         await websocket.close()
         if bastion:
             try:

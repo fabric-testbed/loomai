@@ -5,6 +5,12 @@ metadata:
   labels:
     {{- include "loomai.labels" . | nindent 4 }}
     app.kubernetes.io/component: hub
+  {{- if and .Values.observability.enabled .Values.observability.hubMetrics.scrapeAnnotations }}
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8081"
+    prometheus.io/path: /hub/metrics
+  {{- end }}
 spec:
   type: ClusterIP
   ports:

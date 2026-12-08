@@ -7,6 +7,11 @@ export interface SliceSummary {
   lease_end?: string;
   archived?: boolean;
   has_errors?: boolean;
+  /** False for another project member's slice (fabric.show_project_slices). */
+  owned?: boolean;
+  /** Another member's slice: view/SSH only, never modified from LoomAI. */
+  read_only?: boolean;
+  owner_email?: string;
 }
 
 export interface SliceInterface {
@@ -40,6 +45,7 @@ export interface SliceNode {
   management_ip: string;
   reservation_state: string;
   error_message: string;
+  error_explanation?: FailureExplanation | null;
   username: string;
   components: SliceComponent[];
   interfaces: SliceInterface[];
@@ -64,9 +70,29 @@ export interface SliceNetwork {
   layer: string;
   subnet: string;
   gateway: string;
+  /** Public IPs FABRIC granted to a FABNetv4Ext/FABNetv6Ext network. */
+  public_ips?: string[];
   interfaces: SliceInterface[];
   ip_hints?: Record<string, IpHint>;
   l3_config?: L3Config;
+}
+
+export interface SliceLayoutPosition {
+  x: number;
+  y: number;
+}
+
+/**
+ * Node positions the user arranged in the topology graph, saved per slice.
+ * Keys are logical ids ("node:web", "network:lan"), so a layout made on a
+ * draft still applies after submit.
+ */
+export interface SliceTopologyLayout {
+  version: string;
+  slice_name?: string;
+  generated_by?: string;
+  updated_at?: string;
+  positions: Record<string, SliceLayoutPosition>;
 }
 
 export interface CyNode {
@@ -177,9 +203,25 @@ export interface SliceFacilityPort {
   interfaces: SliceInterface[];
 }
 
+/** Plain-language explanation of a failure (backend app/failure_explainer.py). */
+export interface FailureExplanation {
+  /** Stable slug, e.g. "insufficient_resources"; "unknown" for the fallback. */
+  category: string;
+  /** What went wrong, in the user's terms. Never shown without `action`. */
+  cause: string;
+  /** What to do next (may point to FABRIC support when nothing is self-service). */
+  action: string;
+  source: 'slice' | 'boot_config' | 'weave_run' | 'generic';
+  matched: boolean;
+  /** Present only when the explanation is not already next to its raw text. */
+  raw?: string;
+  sliver?: string;
+}
+
 export interface SliceErrorMessage {
   sliver: string;
   message: string;
+  explanation?: FailureExplanation;
 }
 
 export interface SlicePortMirror {
@@ -194,6 +236,12 @@ export interface SliceData {
   id: string;
   state: string;
   dirty: boolean;
+  /** Set on another project member's slice; see SliceSummary. */
+  read_only?: boolean;
+  owned?: boolean;
+  owner_email?: string;
+  /** Saved topology graph positions, when the user arranged the graph. */
+  layout?: SliceTopologyLayout | null;
   lease_start: string;
   lease_end: string;
   error_messages: SliceErrorMessage[];
@@ -569,6 +617,8 @@ export interface LoomAISettings {
     ssh_command_line: string;
     /** Lease cap for agent-initiated actions; 0 disables it. */
     slice_policy?: { max_lease_hours: number };
+    /** List other project members' slices (read-only). */
+    show_project_slices?: boolean;
   };
   ai: {
     fabric_api_key: string;
@@ -585,6 +635,21 @@ export interface LoomAISettings {
       endpoint_style?: 'auto' | 'chat' | 'responses' | 'non-chat';
     }>;
     tools: Record<string, boolean>;
+    /** Coding harnesses ask before every shell command. Default true; only an explicit false disables it. */
+    harness_command_approval?: boolean;
+    /** Conversation capture for improving the assistant (Langfuse); off unless opted in. */
+    improvement?: {
+      capture_conversations?: boolean;
+      /** Set once the onboarding consent prompt was answered either way. */
+      capture_conversations_answered?: boolean;
+      capture_conversations_decided_at?: string;
+    };
+    /** Self-hosted Langfuse; the hub may inject it via environment instead. secret_key is masked. */
+    langfuse?: {
+      host?: string;
+      public_key?: string;
+      secret_key?: string;
+    };
     assistant?: {
       strict_fabric_query_contract?: boolean;
       final_answer_retry?: boolean;
@@ -651,6 +716,10 @@ export interface LoomAISettings {
   views?: {
     federated_enabled?: boolean;
     composite_enabled?: boolean;
+  };
+  ui?: {
+    /** Start the onboarding tour once per browser session (default true). */
+    show_tour_on_login?: boolean;
   };
 }
 

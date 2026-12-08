@@ -134,6 +134,27 @@ When a tool session starts, `_setup_*_workspace()` functions in `backend/app/rou
 | Antigravity | `AGENTS.md` context | `AGENTS.md` context |
 | Jupyter AI | copied reference skills under `~/.jupyter/fabric_context/` | copied reference agents under `~/.jupyter/fabric_context/` |
 
+### Shell Command Approval
+
+`ai.harness_command_approval` (default on; Configure > AI Tools > Harnesses >
+"Ask before coding agents run shell commands") makes the external harnesses ask
+before each shell command, because they run next to the user's FABRIC token.
+`app.harness_config` writes it per harness:
+
+| Harness | On | Off |
+|---------|----|-----|
+| OpenCode | `permission.bash` allow-list entries become `ask`; `*` stays `deny` | allow-list entries `allow` |
+| Pi | pi-permission-system `bash["*"] = "ask"` | `bash["*"] = "allow"` |
+| Claude Code | `~/.claude/settings.json` `permissions.ask` for every non-read-only seeded `Bash(...)` allow rule | those `ask` rules removed |
+| Codex | `approval_policy = "untrusted"` in a LoomAI-managed `~/.codex/config.toml` | key omitted |
+| Goose | `GOOSE_MODE: smart_approve` in LoomAI-generated config.yaml unless the user set a mode (user-owned files untouched) | line removed if LoomAI added it |
+| Aider, Crush | no change: both already confirm each shell command by default | no change |
+
+Destructive `ask` rules (rm -rf, `loomai * delete*`, force-push) and
+`loomai_harness_delete_*` stay `ask` in both modes. Saving the setting re-syncs
+all harness configs; user-added rules and values LoomAI does not own are kept.
+See `docs/ARCHITECTURE.md` (AI Tools) for the reconciliation rules.
+
 ### Background Model Discovery
 
 On startup, the backend discovers the first healthy LLM and persists it as the shared default:

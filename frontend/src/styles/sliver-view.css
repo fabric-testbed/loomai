@@ -1173,6 +1173,13 @@ td.sliver-indent {
   color: #e25241;
 }
 
+/* The error cell holds a FailureExplanationCard: let it wrap. */
+.all-slivers-view .sliver-table td.fabric-slice-error-message {
+  white-space: normal;
+  max-width: none;
+  overflow: visible;
+}
+
 [data-theme="dark"] .all-slivers-view {
   background: transparent;
 }
@@ -1230,4 +1237,17 @@ td.sliver-indent {
 
 [data-theme="dark"] .all-slivers-view .fabric-slice-resource-table tr.multi-selected {
   background: rgba(39, 170, 225, 0.12);
+}
+
+/* Another project member's slice (fabric.show_project_slices): read-only */
+.slice-row.read-only-slice .slice-name-cell {
+  font-style: italic;
+}
+.slice-owner-cell {
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--fabric-text-muted);
 }

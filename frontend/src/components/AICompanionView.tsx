@@ -12,8 +12,8 @@ import TerminalCompanionView from './TerminalCompanionView';
 import OpenCodeWebView from './OpenCodeWebView';
 import AiderWebView from './AiderWebView';
 import LoomAIChatView from './LoomAIChatView';
+import SparklesIcon from './SparklesIcon';
 import '../styles/ai-companion.css';
-import { assetUrl } from '../utils/assetUrl';
 import { Modal } from './Modal';
 
 const TERM_THEME = {
@@ -234,7 +234,7 @@ export default function AICompanionView({ selectedTool, onToolChange, visible = 
 
   const showCards = tabs.length === 0 && !selectedTool;
 
-  // When a tool is directly selected (from the View dropdown sub-menu),
+  // When a tool is directly selected (from the title bar's AI tools menu),
   // render it full-screen without the card launcher or split pane
   const renderDirectTool = () => {
     if (!selectedTool) return null;
@@ -292,7 +292,7 @@ export default function AICompanionView({ selectedTool, onToolChange, visible = 
               <div className={`ai-card${hubDisabled ? ' hub-disabled' : ''}`} key={tool.id} onClick={hubDisabled ? undefined : () => onToolChange?.(tool.id)} title={hubDisabled ? 'Install LoomAI locally with Docker to use this tool. See github.com/fabric-testbed/loomai' : undefined}>
                 <div className="ai-card-header">
                   <div className={`ai-card-icon ${tool.iconClass}`}>
-                    {tool.icon === '__loomai_icon__' ? <img src={assetUrl('/loomai-icon-transparent.svg')} alt="" style={{ height: 24 }} /> : tool.icon}
+                    {tool.icon === '__loomai_icon__' ? <SparklesIcon size={24} /> : tool.icon}
                   </div>
                   <div className="ai-card-name">{tool.name}</div>
                 </div>

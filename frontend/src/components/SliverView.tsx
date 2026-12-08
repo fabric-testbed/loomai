@@ -6,6 +6,7 @@ import { getFacilityPortSlivers } from '../utils/fabricSlivers';
 import '../styles/sliver-view.css';
 import '../styles/context-menu.css';
 
+import { isExtNetworkType } from '../utils/extNetwork';
 interface SliverViewProps {
   sliceData: SliceData | null;
   selectedElement: Record<string, string> | null;
@@ -438,6 +439,34 @@ export default function SliverView({ sliceData, selectedElement, onRowClick, onB
             }}
           >
             {'\uD83D\uDCBE'} Save as VM Template
+          </button>
+        )}
+
+        {/* SSH key access — VMs with an address */}
+        {vmsWithIp.length > 0 && (
+          <button
+            className="graph-context-menu-item"
+            data-testid="sliver-menu-ssh-keys"
+            onClick={() => {
+              onContextAction({ type: 'manage-ssh-keys', elements: vmsWithIp });
+              setMenu(null);
+            }}
+          >
+            {'\u26BF'} SSH Key Access{vmsWithIp.length > 1 ? ` (${vmsWithIp.length})` : ''}…
+          </button>
+        )}
+
+        {/* Public IPs — FABNetv4Ext / FABNetv6Ext network */}
+        {rows.length === 1 && rows[0].element_type === 'network' && isExtNetworkType(rows[0].type) && (
+          <button
+            className="graph-context-menu-item"
+            data-testid="sliver-menu-public-ips"
+            onClick={() => {
+              onContextAction({ type: 'request-public-ip', elements: rows, networkName: rows[0].name });
+              setMenu(null);
+            }}
+          >
+            {'\u2295'} Public IPs…
           </button>
         )}
 

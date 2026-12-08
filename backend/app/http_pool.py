@@ -13,6 +13,10 @@ async def _inject_tracking_headers(request: httpx.Request) -> None:
 
     for key, value in get_tracking_headers().items():
         request.headers[key] = value
+    # W3C trace context, so FABRIC-side services can correlate a call with the
+    # LoomAI turn that made it (no-op unless telemetry is enabled).
+    from app.telemetry import inject_trace_headers
+    inject_trace_headers(request.headers)
 
 
 # Shared client for FABRIC API calls (artifacts, metrics, projects)

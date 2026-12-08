@@ -233,6 +233,59 @@ if os.path.exists(settings_file):
 
 current_project = settings.get(\"fabric\", {}).get(\"project_id\", \"\")
 
+# A saved project can stop being usable: the hub marks the projects the Core
+# API reports inactive. The Credential Manager refuses tokens for those, and
+# every refused refresh also spends the single-use refresh token, so the saved
+# project must be replaced BEFORE the first refresh.
+inactive_projects = set()
+confirmed_projects = []
+unknown_projects = []
+try:
+    for p in json.loads(os.environ.get(\"FABRIC_PROJECTS_JSON\") or \"[]\"):
+        if not isinstance(p, dict) or not p.get(\"uuid\"):
+            continue
+        if p.get(\"active\") is False:
+            inactive_projects.add(p[\"uuid\"])
+        elif p.get(\"active\") is True:
+            confirmed_projects.append(p[\"uuid\"])
+        else:
+            unknown_projects.append(p[\"uuid\"])
+except Exception:
+    inactive_projects = set()
+    confirmed_projects = []
+    unknown_projects = []
+# Confirmed active first, then those whose status the hub could not check.
+usable_projects = confirmed_projects + unknown_projects
+no_usable_project = False
+if hub_project_id in inactive_projects:
+    hub_project_id = \"\"
+if not hub_project_id and usable_projects:
+    # The hub named no (usable) project but listed others: take one of those.
+    hub_project_id = usable_projects[0]
+if current_project in inactive_projects:
+    if hub_project_id:
+        print(f\"FABlib: saved project_id {current_project} is no longer active; switching to {hub_project_id}\")
+    else:
+        # Nothing to switch to. Do not leave the inactive project configured,
+        # and do not spend the refresh token on a request that must fail.
+        print(f\"FABlib: saved project_id {current_project} is no longer active and no active project is available; clearing it\")
+        no_usable_project = True
+        os.environ.pop(\"FABRIC_PROJECT_ID\", None)
+        settings.setdefault(\"fabric\", {})[\"project_id\"] = \"\"
+        with open(settings_file, \"w\") as f:
+            json.dump(settings, f, indent=2)
+        if os.path.exists(fabric_rc_file):
+            with open(fabric_rc_file) as f:
+                rc_lines = [l for l in f.readlines() if not l.startswith(\"export FABRIC_PROJECT_ID=\")]
+            with open(fabric_rc_file, \"w\") as f:
+                f.writelines(rc_lines)
+    current_project = \"\"
+if not current_project and not hub_project_id and inactive_projects and not usable_projects:
+    # First launch (or just cleared) and every project the hub knows of is
+    # inactive: there is nothing a token could be issued for.
+    no_usable_project = True
+    os.environ.pop(\"FABRIC_PROJECT_ID\", None)
+
 if not current_project and hub_project_id:
     # First launch — use the project_id injected by the hub authenticator
     settings.setdefault(\"fabric\", {})[\"project_id\"] = hub_project_id
@@ -289,15 +342,18 @@ if not current_bastion and hub_bastion_login:
 elif current_bastion:
     print(f\"FABlib: using existing bastion_username {current_bastion}\")
 
-try:
-    from fabrictestbed_extensions.fablib.fablib import FablibManager as fablib_manager
-    fablib = fablib_manager()
-    fablib.verify_and_configure()
-    print(\"FABlib: verify_and_configure completed successfully\")
-    fablib.save_config()
-    print(\"FABlib: save_config completed\")
-except Exception as e:
-    print(f\"WARN: FABlib verify_and_configure/save_config failed: {e}\")
+if no_usable_project:
+    print(\"WARN: FABlib not configured: none of your FABRIC projects is active\")
+else:
+    try:
+        from fabrictestbed_extensions.fablib.fablib import FablibManager as fablib_manager
+        fablib = fablib_manager()
+        fablib.verify_and_configure()
+        print(\"FABlib: verify_and_configure completed successfully\")
+        fablib.save_config()
+        print(\"FABlib: save_config completed\")
+    except Exception as e:
+        print(f\"WARN: FABlib verify_and_configure/save_config failed: {e}\")
 
 # Ensure id_token.json is valid JSON (FABlib may produce concatenated output)
 try:

@@ -292,3 +292,123 @@ def test_switch_user_changes_active_and_swaps_ai_home(client, tmp_path):
 def test_switch_unknown_user_404(client, tmp_path):
     _seed_two_users(tmp_path / "storage")
     assert client.post("/api/users/switch", json={"uuid": "no-such-uuid"}).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# ai.harness_command_approval re-syncs harness configs when toggled
+# ---------------------------------------------------------------------------
+
+
+def test_put_settings_resyncs_harnesses_only_when_command_approval_changes(client, monkeypatch):
+    import app.routes.ai_terminal as ai_terminal
+
+    calls = []
+    monkeypatch.setattr(ai_terminal, "sync_ai_tool_harness_defaults", lambda *a, **k: calls.append(a) or {})
+
+    # Default is on; saving an unrelated change does not re-sync.
+    assert client.put("/api/settings", json={"ai": {"nrp_server_url": "https://nrp.example"}}).status_code == 200
+    assert calls == []
+
+    resp = client.put("/api/settings", json={"ai": {"harness_command_approval": False}})
+    assert resp.status_code == 200
+    assert resp.json()["ai"]["harness_command_approval"] is False
+    assert len(calls) == 1
+
+    # Same value again: nothing to rewrite.
+    assert client.put("/api/settings", json={"ai": {"harness_command_approval": False}}).status_code == 200
+    assert len(calls) == 1
+
+    assert client.put("/api/settings", json={"ai": {"harness_command_approval": True}}).status_code == 200
+    assert len(calls) == 2
+    assert client.get("/api/settings").json()["ai"]["harness_command_approval"] is True
+
+
+# ---------------------------------------------------------------------------
+# Onboarding: tour-on-login preference and the consent prompt's answered flag
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def no_collector(monkeypatch):
+    for k in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY", "LANGFUSE_OTLP_ENDPOINT"):
+        monkeypatch.delenv(k, raising=False)
+
+
+def test_onboarding_defaults(client, no_collector):
+    r = client.get("/api/settings/onboarding")
+    assert r.status_code == 200
+    assert r.json() == {
+        "show_tour_on_login": True,
+        "capture_conversations": False,
+        "capture_conversations_answered": False,
+        "capture_conversations_decided_at": None,
+        "capture_configured": False,
+    }
+
+
+def test_onboarding_reports_a_configured_collector(client, monkeypatch):
+    monkeypatch.setenv("LANGFUSE_OTLP_ENDPOINT", "http://collector.test:4319/v1/traces")
+    assert client.get("/api/settings/onboarding").json()["capture_configured"] is True
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_onboarding_consent_answer_is_recorded(client, answer):
+    r = client.put("/api/settings/onboarding", json={"capture_conversations": answer})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["capture_conversations"] is answer
+    assert body["capture_conversations_answered"] is True
+    decided = body["capture_conversations_decided_at"]
+    assert decided and decided.endswith("Z")
+    from datetime import datetime
+    datetime.fromisoformat(decided.replace("Z", "+00:00"))
+    imp = client.get("/api/settings").json()["ai"]["improvement"]
+    assert imp == {"capture_conversations": answer, "capture_conversations_answered": True,
+                   "capture_conversations_decided_at": decided}
+
+
+def test_onboarding_existing_opt_in_counts_as_answered(client):
+    # An opt-in saved by an older version (before the answered flag existed).
+    from app import settings_manager
+    settings_manager.save_settings({"ai": {"improvement": {"capture_conversations": True}}})
+    assert client.get("/api/settings/onboarding").json()["capture_conversations_answered"] is True
+
+
+def test_full_settings_put_cannot_change_consent(client):
+    """A Settings form loaded before the user opted in sends its stale copy back: consent must survive."""
+    stale = client.get("/api/settings").json()             # loaded while consent was unanswered/off
+    assert stale["ai"]["improvement"]["capture_conversations"] is False
+    opted = client.put("/api/settings/onboarding", json={"capture_conversations": True}).json()
+    stale["ai"]["improvement"]["capture_conversations_answered"] = False
+    stale["ai"]["improvement"]["capture_conversations_decided_at"] = ""
+    assert client.put("/api/settings", json=stale).status_code == 200
+    now = client.get("/api/settings/onboarding").json()
+    assert now["capture_conversations"] is True
+    assert now["capture_conversations_answered"] is True
+    assert now["capture_conversations_decided_at"] == opted["capture_conversations_decided_at"]
+    # ...and the other direction: a stale "on" cannot re-enable a withdrawn consent.
+    stale_on = client.get("/api/settings").json()
+    client.put("/api/settings/onboarding", json={"capture_conversations": False})
+    assert client.put("/api/settings", json=stale_on).status_code == 200
+    assert client.get("/api/settings/onboarding").json()["capture_conversations"] is False
+
+
+def test_full_settings_put_still_saves_other_keys(client):
+    r = client.put("/api/settings", json={"ai": {"improvement": {"capture_conversations": True},
+                                                 "harness_command_approval": False}})
+    assert r.status_code == 200
+    s = client.get("/api/settings").json()
+    assert s["ai"]["harness_command_approval"] is False
+    assert s["ai"]["improvement"]["capture_conversations"] is False
+
+
+def test_onboarding_tour_toggle_leaves_consent_alone(client, no_collector):
+    r = client.put("/api/settings/onboarding", json={"show_tour_on_login": False})
+    assert r.json() == {
+        "show_tour_on_login": False,
+        "capture_conversations": False,
+        "capture_conversations_answered": False,
+        "capture_conversations_decided_at": None,
+        "capture_configured": False,
+    }
+    assert client.get("/api/settings").json()["ui"]["show_tour_on_login"] is False
+    assert client.put("/api/settings/onboarding", json={"show_tour_on_login": True}).json()["show_tour_on_login"] is True

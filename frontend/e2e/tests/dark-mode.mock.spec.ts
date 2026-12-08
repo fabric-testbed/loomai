@@ -8,7 +8,7 @@ test.describe('Dark Mode', () => {
 
   test('defaults to light mode', async ({ page }) => {
     await page.goto('/');
-    await expect(page.getByRole('button', { name: /View FABRIC/ })).toBeVisible();
+    await expect(page.getByTestId('titlebar-tab-infrastructure')).toHaveAttribute('aria-current', 'page');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   });
 

@@ -45,16 +45,26 @@ async def init_db() -> None:
             ("token_stores", "project_id", "VARCHAR(255)"),
             ("token_stores", "projects_json", "TEXT"),
             ("users", "bastion_login", "VARCHAR(255)"),
+            ("servers", "last_busy", "TIMESTAMP"),
+            ("servers", "activity_reported", "BOOLEAN"),
         ]
-        for table, col, col_type in migrations:
-            try:
-                await conn.execute(
-                    __import__("sqlalchemy").text(
-                        f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"
-                    )
-                )
+        # Look at what is there and add only what is missing. Blindly running
+        # every ALTER and ignoring "already exists" works on SQLite, but on
+        # PostgreSQL the first failure aborts the transaction and every later
+        # column is silently skipped.
+        def _add_missing_columns(sync_conn) -> None:
+            from sqlalchemy import inspect, text
+
+            inspector = inspect(sync_conn)
+            for table, col, col_type in migrations:
+                existing = {c["name"] for c in inspector.get_columns(table)}
+                if col in existing:
+                    continue
+                sync_conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}"))
                 logger.info("Migrated %s: added %s column", table, col)
-            except Exception:
-                pass  # Column already exists
+
+        # A failure here is raised: the hub would fail on the missing column
+        # at the first query anyway, far from the cause.
+        await conn.run_sync(_add_missing_columns)
 
     logger.info("Database tables ready")

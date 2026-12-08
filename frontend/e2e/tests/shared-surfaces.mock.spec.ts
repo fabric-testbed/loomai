@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { openTitleView } from '../helpers/gui-helpers';
 import { mockAllApis } from '../fixtures/api-mocks';
 import {
   configStatus,
@@ -9,8 +10,7 @@ import {
 } from '../fixtures/test-data';
 
 async function openTopView(page: import('@playwright/test').Page, label: RegExp | string) {
-  await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-  await page.locator('.title-pill-dropdown').getByRole('button', { name: label }).click();
+  await openTitleView(page, label);
 }
 
 test.describe('shared WebUI surfaces with mocked APIs', () => {
@@ -84,7 +84,9 @@ test.describe('shared WebUI surfaces with mocked APIs', () => {
     await mockAllApis(page, scenario);
     await page.goto('/');
 
-    await openTopView(page, /LoomAI/);
+    // Full-screen LoomAI lives in the AI tools menu beside Ask LoomAI.
+    await page.getByTestId('titlebar-ai-tools-toggle').click();
+    await page.getByRole('menuitem', { name: /LoomAI \(full screen\)/ }).click();
     await expect(page.getByTestId('ai-chat-model-select')).toBeVisible();
     await page.getByTestId('ai-chat-model-select').selectOption('fabric/mock-model');
 

@@ -9,6 +9,8 @@ vi.mock('../api/client', () => ({
   removeNetwork: vi.fn(),
   removeFacilityPort: vi.fn(),
   removePortMirror: vi.fn(),
+  getSettings: vi.fn(),
+  setShowProjectSlices: vi.fn(),
 }));
 
 const sliceData: SliceData = {
@@ -67,17 +69,19 @@ const sliceData: SliceData = {
   graph: { nodes: [], edges: [] },
 };
 
-function renderView(onContextAction = vi.fn()) {
+function renderView(onContextAction = vi.fn(), slices: any[] = [{ id: 'slice-1', name: 'fabric-member', state: 'Draft' }]) {
+  const onRefreshSlices = vi.fn();
   return {
     onContextAction,
+    onRefreshSlices,
     ...render(
       <AllSliversView
-        slices={[{ id: 'slice-1', name: 'fabric-member', state: 'Draft' }]}
+        slices={slices}
         dark={false}
         selectedSliceId=""
         onSliceSelect={() => {}}
         onDeleteSlice={vi.fn()}
-        onRefreshSlices={vi.fn()}
+        onRefreshSlices={onRefreshSlices}
         onContextAction={onContextAction}
       />,
     ),
@@ -87,13 +91,14 @@ function renderView(onContextAction = vi.fn()) {
 describe('AllSliversView resource context menu', () => {
   beforeEach(() => {
     vi.mocked(api.getSlice).mockResolvedValue(sliceData);
+    vi.mocked(api.getSettings).mockResolvedValue({ fabric: { show_project_slices: false } } as any);
   });
 
   it('right-click delete sends the resource slice name for network, facility port, and port mirror rows', async () => {
     const { onContextAction } = renderView();
 
     fireEvent.click(screen.getByTestId('fabric-slice-expand'));
-    await waitFor(() => expect(api.getSlice).toHaveBeenCalledWith('fabric-member'));
+    await waitFor(() => expect(api.getSlice).toHaveBeenCalledWith('slice-1'));
     await screen.findAllByTestId('fabric-resource-row');
 
     for (const [resourceName, elementType] of [
@@ -114,5 +119,89 @@ describe('AllSliversView resource context menu', () => {
         })],
       });
     }
+  });
+});
+
+describe('AllSliversView project members toggle', () => {
+  afterEach(() => vi.clearAllMocks());
+
+  it('reflects the saved setting, saves only that key, and reloads the list', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({ fabric: { show_project_slices: false } } as any);
+    vi.mocked(api.setShowProjectSlices).mockResolvedValue({ fabric: { show_project_slices: true } } as any);
+    const { onRefreshSlices } = renderView();
+
+    const toggle = screen.getByTestId('show-project-slices') as HTMLInputElement;
+    // Unknown until settings load: never show a guessed value as editable.
+    expect(toggle).toBeDisabled();
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    expect(toggle.checked).toBe(false);
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(api.setShowProjectSlices).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(toggle.checked).toBe(true));
+    expect(onRefreshSlices).toHaveBeenCalled();
+  });
+
+  it('keeps the old value and flags the failure when the save is refused', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({ fabric: { show_project_slices: true } } as any);
+    vi.mocked(api.setShowProjectSlices).mockRejectedValue(new Error('settings are read-only'));
+    const { onRefreshSlices } = renderView();
+
+    const toggle = screen.getByTestId('show-project-slices') as HTMLInputElement;
+    await waitFor(() => expect(toggle.checked).toBe(true));
+
+    fireEvent.click(toggle);
+
+    expect(await screen.findByTestId('show-project-slices-error')).toBeInTheDocument();
+    expect(toggle.checked).toBe(true);
+    expect(onRefreshSlices).not.toHaveBeenCalled();
+  });
+
+  it('shows the persisted value when a save fails after it was written', async () => {
+    // First read: off. The save errors, but the re-read shows it was stored.
+    vi.mocked(api.getSettings)
+      .mockResolvedValueOnce({ fabric: { show_project_slices: false } } as any)
+      .mockResolvedValue({ fabric: { show_project_slices: true } } as any);
+    vi.mocked(api.setShowProjectSlices).mockRejectedValue(new Error('SETTINGS_APPLY_FAILED'));
+    const { onRefreshSlices } = renderView();
+
+    const toggle = screen.getByTestId('show-project-slices') as HTMLInputElement;
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    fireEvent.click(toggle);
+
+    expect(await screen.findByTestId('show-project-slices-error')).toBeInTheDocument();
+    await waitFor(() => expect(toggle.checked).toBe(true));
+    expect(onRefreshSlices).toHaveBeenCalled();
+  });
+
+  it('disables the toggle when the saved value cannot be determined', async () => {
+    vi.mocked(api.getSettings)
+      .mockResolvedValueOnce({ fabric: { show_project_slices: false } } as any)
+      .mockRejectedValue(new Error('backend unreachable'));
+    vi.mocked(api.setShowProjectSlices).mockRejectedValue(new Error('backend unreachable'));
+    renderView();
+
+    const toggle = screen.getByTestId('show-project-slices') as HTMLInputElement;
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+    fireEvent.click(toggle);
+
+    expect(await screen.findByTestId('show-project-slices-error')).toBeInTheDocument();
+    await waitFor(() => expect(toggle).toBeDisabled());
+  });
+
+  it('is available when the user has no slices at all', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({ fabric: { show_project_slices: false } } as any);
+    vi.mocked(api.setShowProjectSlices).mockResolvedValue({ fabric: { show_project_slices: true } } as any);
+    const { onRefreshSlices } = renderView(vi.fn(), []);
+
+    expect(screen.getByText(/No slices available/)).toBeInTheDocument();
+    const toggle = screen.getByTestId('show-project-slices') as HTMLInputElement;
+    await waitFor(() => expect(toggle).not.toBeDisabled());
+
+    fireEvent.click(toggle);
+
+    await waitFor(() => expect(api.setShowProjectSlices).toHaveBeenCalledWith(true));
+    await waitFor(() => expect(onRefreshSlices).toHaveBeenCalled());
   });
 });

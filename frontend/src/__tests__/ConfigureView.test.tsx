@@ -32,6 +32,8 @@ vi.mock('../api/client', () => ({
   testSetting: vi.fn(),
   testCustomProvider: vi.fn(),
   resetToolConfig: vi.fn(),
+  getOnboarding: vi.fn(() => Promise.resolve({ show_tour_on_login: true, capture_conversations: false, capture_conversations_answered: false, capture_configured: true })),
+  updateOnboarding: vi.fn(),
 }));
 
 vi.mock('../components/AppDialogProvider', () => ({
@@ -279,6 +281,146 @@ describe('ConfigureView', () => {
     expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
       fabric: expect.objectContaining({ slice_policy: { max_lease_hours: 24 } }),
     }));
+  });
+
+  it('saves the conversation-capture opt-in at once through the consent endpoint, never the full save', async () => {
+    vi.mocked(api.getOnboarding).mockResolvedValue({
+      show_tour_on_login: true, capture_conversations: false, capture_conversations_answered: false,
+      capture_conversations_decided_at: null, capture_configured: true,
+    });
+    vi.mocked(api.updateOnboarding).mockResolvedValue({
+      show_tour_on_login: true, capture_conversations: true, capture_conversations_answered: true,
+      capture_conversations_decided_at: '2026-11-11T12:00:00Z', capture_configured: true,
+    });
+    renderConfigure();
+
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'llms')!);
+
+    const save = await screen.findByTestId('configure-save');
+    const optIn = await screen.findByTestId('settings-capture-conversations');
+    await waitFor(() => expect(optIn).not.toBeChecked());
+    expect(screen.queryByTestId('settings-capture-not-collected')).not.toBeInTheDocument();
+
+    fireEvent.click(optIn);
+    await waitFor(() => expect(api.updateOnboarding).toHaveBeenCalledWith({ capture_conversations: true }));
+    expect(await screen.findByTestId('settings-capture-status')).toHaveTextContent('Saved');
+    expect(optIn).toBeChecked();
+    expect(save).toBeDisabled();                  // consent is not part of the form's dirty state
+
+    // A later full save (another field) does not carry ai.improvement.
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'ai-tools')!);
+    const lease = await screen.findByTestId('agent-lease-hours-input');
+    fireEvent.change(lease, { target: { value: '12' } });
+    await waitFor(() => expect(save).not.toBeDisabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
+    const sent = vi.mocked(api.saveSettings).mock.calls[0][0] as any;
+    expect(sent.ai.improvement).toBeUndefined();
+  });
+
+  it('says nothing is collected when the deployment has no conversation collector', async () => {
+    vi.mocked(api.getOnboarding).mockResolvedValue({
+      show_tour_on_login: true, capture_conversations: false, capture_conversations_answered: false,
+      capture_conversations_decided_at: null, capture_configured: false,
+    });
+    renderConfigure();
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'llms')!);
+    expect(await screen.findByTestId('settings-capture-not-collected')).toHaveTextContent('Nothing is being collected in this deployment');
+  });
+
+  it('puts the opt-in back if saving it fails', async () => {
+    vi.mocked(api.updateOnboarding).mockRejectedValue(new Error('offline'));
+    renderConfigure();
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'llms')!);
+    const optIn = await screen.findByTestId('settings-capture-conversations');
+    await waitFor(() => expect(optIn).not.toBeChecked());
+    fireEvent.click(optIn);
+    expect(await screen.findByTestId('settings-capture-status')).toHaveTextContent('Could not save');
+    expect(optIn).not.toBeChecked();
+  });
+
+  it('defaults the harness command-approval checkbox on, enables Save when unticked, and saves false', async () => {
+    renderConfigure();
+
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'ai-tools')!);
+
+    const save = await screen.findByTestId('configure-save');
+    const approval = await screen.findByTestId('settings-harness-command-approval');
+    // The mock settings omit the key: a missing value means approval is on.
+    await waitFor(() => expect(approval).toBeChecked());
+    expect(screen.getByText('Ask before coding agents run shell commands (recommended)')).toBeInTheDocument();
+    expect(save).toBeDisabled();
+
+    fireEvent.click(approval);
+    await waitFor(() => expect(save).not.toBeDisabled());
+
+    // Re-ticking returns to the saved value, so the form is clean again.
+    fireEvent.click(approval);
+    await waitFor(() => expect(save).toBeDisabled());
+
+    fireEvent.click(approval);
+    await waitFor(() => expect(save).not.toBeDisabled());
+    fireEvent.click(save);
+
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      ai: expect.objectContaining({ harness_command_approval: false }),
+    })));
+  });
+
+  it('shows the harness command-approval checkbox unticked when the setting is false', async () => {
+    const settings = mockSettings();
+    (settings.ai as any).harness_command_approval = false;
+    vi.mocked(api.getSettings).mockResolvedValue(settings as any);
+
+    renderConfigure();
+
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'ai-tools')!);
+
+    const approval = await screen.findByTestId('settings-harness-command-approval');
+    await waitFor(() => expect(approval).not.toBeChecked());
+    const save = await screen.findByTestId('configure-save');
+    expect(save).toBeDisabled();
+
+    fireEvent.click(approval);
+    await waitFor(() => expect(save).not.toBeDisabled());
+    fireEvent.click(save);
+
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      ai: expect.objectContaining({ harness_command_approval: true }),
+    })));
+  });
+
+  it('opens on the section it is given', async () => {
+    render(<ConfigureView onConfigured={vi.fn()} initialSection="llms" />);
+    expect(await screen.findByTestId('settings-capture-conversations')).toBeInTheDocument();
+  });
+
+  it('re-enables the tour on login from Appearance and saves it server-side', async () => {
+    const settings = mockSettings();
+    (settings as any).ui = { show_tour_on_login: false };
+    vi.mocked(api.getSettings).mockResolvedValue(settings as any);
+
+    renderConfigure();
+    const tabs = await screen.findAllByTestId('configure-section-tab');
+    fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'appearance')!);
+
+    const save = await screen.findByTestId('configure-save');
+    const toggle = await screen.findByTestId('settings-show-tour-on-login');
+    await waitFor(() => expect(toggle).not.toBeChecked());
+    expect(save).toBeDisabled();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(save).not.toBeDisabled());
+    fireEvent.click(save);
+
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({
+      ui: expect.objectContaining({ show_tour_on_login: true }),
+    })));
   });
 
   it('tests and saves custom provider endpoint style', async () => {

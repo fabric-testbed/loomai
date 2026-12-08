@@ -192,18 +192,14 @@ def _save_provisions(slice_name: str, rules: list):
 # FABlib node helper
 # ---------------------------------------------------------------------------
 
-def _get_node(slice_name: str, node_name: str):
-    """Return FABlib node object for a slice/node pair."""
-    fablib = get_fablib()
-    from app.slice_registry import get_slice_uuid
-    uuid = get_slice_uuid(slice_name)
-    if uuid:
-        try:
-            slice_obj = fablib.get_slice(slice_id=uuid)
-            return slice_obj.get_node(node_name)
-        except Exception:
-            pass
-    slice_obj = fablib.get_slice(slice_name)
+def _get_node(slice_name: str, node_name: str, *, allow_shared: bool = False):
+    """Return FABlib node object for a slice/node pair.
+
+    ``allow_shared`` lets file transfer reach a project member's slice (see
+    ``project_slices.lookup_fabric_slice``); automation callers leave it off.
+    """
+    from app.project_slices import lookup_fabric_slice
+    slice_obj = lookup_fabric_slice(get_fablib(), slice_name, allow_shared=allow_shared)
     return slice_obj.get_node(node_name)
 
 
@@ -215,16 +211,8 @@ def _get_sftp(slice_name: str, node_name: str):
     """Return (bastion, target_client, sftp_client) for a VM node."""
     import paramiko
 
-    fablib = get_fablib()
-    from app.slice_registry import get_slice_uuid
-    uuid = get_slice_uuid(slice_name)
-    if uuid:
-        try:
-            slice_obj = fablib.get_slice(slice_id=uuid)
-        except Exception:
-            slice_obj = fablib.get_slice(slice_name)
-    else:
-        slice_obj = fablib.get_slice(slice_name)
+    from app.project_slices import lookup_fabric_slice
+    slice_obj = lookup_fabric_slice(get_fablib(), slice_name, allow_shared=True)
     node_obj = slice_obj.get_node(node_name)
     management_ip = str(node_obj.get_management_ip())
     username = node_obj.get_username()
@@ -482,7 +470,7 @@ class VmDownloadRequest(BaseModel):
 async def download_vm_file(slice_name: str, node_name: str, body: VmDownloadRequest):
     slice_name = resolve_slice_name(slice_name)
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         base = _browse_dir()
         dest = _safe_path(base, body.dest_dir, writable=True)
         os.makedirs(dest, exist_ok=True)
@@ -523,7 +511,7 @@ async def upload_to_vm(slice_name: str, node_name: str, body: VmUploadRequest):
                 node_name=node_name,
             ))
 
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         try:
             if os.path.isdir(local_path):
                 node_obj.upload_directory(local_path, body.dest)
@@ -581,7 +569,7 @@ async def upload_direct_to_vm(
 
         # 2. Push to VM via FABlib (in a thread)
         def _do():
-            node_obj = _get_node(slice_name, node_name)
+            node_obj = _get_node(slice_name, node_name, allow_shared=True)
             # Check if we have top-level directories (folder upload)
             top_items = os.listdir(tmp_dir)
             for item in top_items:
@@ -612,7 +600,7 @@ async def download_direct_from_vm(
     local_path = os.path.join(tmp_dir, filename)
 
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         try:
             node_obj.download_file(local_path, remote_path)
         except Exception as e:
@@ -717,7 +705,7 @@ async def read_vm_file_content(slice_name: str, node_name: str, body: VmReadFile
     """Read a text file from a VM for in-browser editing."""
     slice_name = resolve_slice_name(slice_name)
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         stdout, stderr = node_obj.execute(
             f"cat {body.path!r}", quiet=True
         )
@@ -736,7 +724,7 @@ async def write_vm_file_content(slice_name: str, node_name: str, body: VmWriteFi
     """Write a text file on a VM from in-browser editor."""
     slice_name = resolve_slice_name(slice_name)
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         # Use python to write the file to handle arbitrary content safely
         import base64
         encoded = base64.b64encode(body.content.encode("utf-8")).decode("ascii")
@@ -764,7 +752,7 @@ async def vm_mkdir(slice_name: str, node_name: str, body: VmMkdirRequest):
     """Create a directory on the VM."""
     slice_name = resolve_slice_name(slice_name)
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         stdout, stderr = node_obj.execute(f"mkdir -p {body.path!r}", quiet=True)
         if stderr and stderr.strip():
             raise HTTPException(status_code=500, detail=error_detail(
@@ -788,7 +776,7 @@ async def vm_delete(slice_name: str, node_name: str, body: VmDeleteRequest):
     """Delete a file or directory on the VM."""
     slice_name = resolve_slice_name(slice_name)
     def _do():
-        node_obj = _get_node(slice_name, node_name)
+        node_obj = _get_node(slice_name, node_name, allow_shared=True)
         stdout, stderr = node_obj.execute(f"rm -rf {body.path!r}", quiet=True)
         if stderr and stderr.strip():
             raise HTTPException(status_code=500, detail=error_detail(
@@ -814,6 +802,8 @@ class VmExecBody(BaseModel):
 async def execute_on_vm(slice_name: str, node_name: str, body: VmExecBody):
     """Execute an ad-hoc command on a VM node."""
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     # Default to 600s (10 min) which covers apt update + apt install of ~20
     # packages on a cold Ubuntu VM. Allow the caller to override up to 30 min.
     timeout = 600 if body.timeout is None else max(10, min(1800, int(body.timeout)))
@@ -842,6 +832,8 @@ async def reboot_and_wait(slice_name: str, node_name: str, body: VmRebootBody):
     """
     import time as _time
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     timeout = max(30, min(1500, int(body.timeout or 300)))
 
     def _try_ssh(node_obj) -> bool:
@@ -1119,12 +1111,17 @@ async def save_boot_config(slice_name: str, node_name: str, body: BootConfigBody
 @router.post("/api/files/boot-config/{slice_name}/{node_name}/execute")
 async def execute_boot_config(slice_name: str, node_name: str):
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     config = _load_boot_config(slice_name, node_name)
     results = []
 
     def _do():
+        from app.project_slices import SliceReadOnlyError
         try:
             node_obj = _get_node(slice_name, node_name)
+        except SliceReadOnlyError:
+            raise
         except Exception as e:
             raise HTTPException(status_code=500, detail=error_detail(
                 "BOOT_CONFIG_EXECUTE_FAILED",
@@ -1236,6 +1233,8 @@ async def execute_boot_config(slice_name: str, node_name: str):
 async def execute_all_boot_configs(slice_name: str):
     """Run boot config (uploads, network, commands) on every node that has one."""
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     from app.routes.slices import _get_slice_obj
 
     def _do():
@@ -1412,6 +1411,8 @@ def get_boot_log(slice_name: str):
 async def execute_all_boot_configs_stream(slice_name: str):
     """Run boot config on every node, streaming SSE progress."""
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     import logging
     logging.getLogger("files").info(f"[boot-config-stream] called for slice={slice_name}")
     from app.routes.slices import _get_slice_obj

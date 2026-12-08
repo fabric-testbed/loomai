@@ -2,9 +2,10 @@
 import InAppSelect from './InAppSelect';
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import cytoscape, { type Core, type EventObject } from 'cytoscape';
-import type { CyGraph, SliceData, RecipeSummary } from '../types/fabric';
+import type { CyGraph, SliceData, RecipeSummary, SliceTopologyLayout } from '../types/fabric';
 import * as api from '../api/client';
 import '../styles/context-menu.css';
+import { isExtNetworkType } from '../utils/extNetwork';
 
 // Register layout extensions
 import dagre from 'cytoscape-dagre';
@@ -391,12 +392,13 @@ const LAYOUTS: Record<string, any> = {
 };
 
 export interface ContextMenuAction {
-  type: 'terminal' | 'delete' | 'delete-slice' | 'delete-component' | 'delete-facility-port' | 'save-vm-template' | 'apply-recipe' | 'open-client' | 'open-boot-log' | 'run-boot-config' | 'run-boot-config-node' | 'chi-ssh' | 'chi-reboot' | 'chi-stop' | 'chi-start' | 'chi-delete' | 'chi-apply-recipe' | 'chi-assign-fip' | 'chi-run-boot-config' | 'chi-open-web' | 'chi-save-template' | 'sphere-ssh';
+  type: 'terminal' | 'delete' | 'delete-slice' | 'delete-component' | 'delete-facility-port' | 'save-vm-template' | 'apply-recipe' | 'open-client' | 'open-boot-log' | 'run-boot-config' | 'run-boot-config-node' | 'chi-ssh' | 'chi-reboot' | 'chi-stop' | 'chi-start' | 'chi-delete' | 'chi-apply-recipe' | 'chi-assign-fip' | 'chi-run-boot-config' | 'chi-open-web' | 'chi-save-template' | 'sphere-ssh' | 'request-public-ip' | 'manage-ssh-keys';
   elements: Record<string, string>[];
   sliceNames?: string[];
   nodeName?: string;
   componentName?: string;
   fpName?: string;
+  networkName?: string;
   recipeName?: string;
   port?: number;
   instanceId?: string;
@@ -445,6 +447,10 @@ interface CytoscapeGraphProps {
   chameleonGraph?: { nodes: any[]; edges: any[] } | null;
   /** When true, update element data in-place; topology additions/removals still re-layout. */
   preserveLayout?: boolean;
+  /** Positions the user arranged earlier; applied when layout is "saved". */
+  savedLayout?: SliceTopologyLayout | null;
+  /** Called (debounced) after the user drags a node, with all positions. */
+  onSaveLayout?: (layout: SliceTopologyLayout) => void | Promise<void>;
   onLayoutChange: (layout: string) => void;
   onNodeClick: (data: Record<string, string>) => void;
   onEdgeClick: (data: Record<string, string>) => void;
@@ -671,6 +677,70 @@ function warnAboutDroppedGraphElements(sanitized: SanitizedGraphElements) {
   });
 }
 
+// --- Saved layout -----------------------------------------------------------
+
+/**
+ * Keys a node's saved position is stored under, most specific first. They are
+ * logical ("node:web"), not graph element ids, because element ids embed the
+ * slice id and that changes when a draft is submitted.
+ */
+export function layoutKeysForElementData(data: Record<string, any>): string[] {
+  const elementType = String(data.element_type || '');
+  const name = String(data.name || '');
+  const id = String(data.id || '');
+  const keys: string[] = [];
+  if (elementType === 'fabnet-internet') {
+    if (id.startsWith('shared:')) keys.push('fabnet-internet:shared');
+    keys.push('fabnet-internet:v4', 'fabnet-internet:fabric');
+  }
+  if (elementType && name) keys.push(`${elementType}:${name}`);
+  if (id) keys.push(`id:${id}`);
+  return Array.from(new Set(keys));
+}
+
+function isLayoutPositionableElement(data: Record<string, any>): boolean {
+  // Compound boxes take their position from their children.
+  return !['slice', 'chameleon_cluster', 'composite_member'].includes(String(data.element_type || ''));
+}
+
+export function hasSavedLayoutPositions(savedLayout?: SliceTopologyLayout | null): boolean {
+  return Boolean(savedLayout?.positions && Object.keys(savedLayout.positions).length > 0);
+}
+
+function applySavedLayout(cy: Core, savedLayout?: SliceTopologyLayout | null): number {
+  const positions = savedLayout?.positions || {};
+  let applied = 0;
+  cy.nodes().not('.component').forEach((node) => {
+    if (!isLayoutPositionableElement(node.data())) return;
+    const pos = layoutKeysForElementData(node.data())
+      .map((key) => positions[key])
+      .find((p) => p && Number.isFinite(p.x) && Number.isFinite(p.y));
+    if (!pos) return;
+    node.position({ x: pos.x, y: pos.y });
+    applied += 1;
+  });
+  return applied;
+}
+
+function captureLayout(cy: Core): SliceTopologyLayout {
+  const positions: SliceTopologyLayout['positions'] = {};
+  cy.nodes().not('.component').forEach((node) => {
+    if (!isLayoutPositionableElement(node.data())) return;
+    const key = layoutKeysForElementData(node.data())[0];
+    if (!key) return;
+    const pos = node.position();
+    if (!Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return;
+    positions[key] = { x: Math.round(pos.x * 100) / 100, y: Math.round(pos.y * 100) / 100 };
+  });
+  return { version: 'slice-layout.v1', generated_by: 'loomai-ui', positions };
+}
+
+function layoutSignature(savedLayout?: SliceTopologyLayout | null): string {
+  return JSON.stringify(savedLayout?.positions || {});
+}
+
+const LAYOUT_SAVE_DEBOUNCE_MS = 600;
+
 export default React.memo(function CytoscapeGraph({
   graph,
   layout,
@@ -678,6 +748,8 @@ export default React.memo(function CytoscapeGraph({
   sliceData,
   recipes,
   bootNodeStatus,
+  savedLayout,
+  onSaveLayout,
   onLayoutChange,
   onNodeClick,
   onEdgeClick,
@@ -690,7 +762,28 @@ export default React.memo(function CytoscapeGraph({
   const cyRef = useRef<Core | null>(null);
   const prevGraphRef = useRef<CyGraph | null>(null);
   const prevElementIdsRef = useRef<GraphElementIdSnapshot | null>(null);
-  const prevLayoutRef = useRef<string>(layout);
+  const hasSavedLayout = hasSavedLayoutPositions(savedLayout);
+  // "saved" is a mode, not an algorithm: positions come from the saved layout
+  // and dagre only places nodes that have no saved position yet.
+  const layoutMode = layout === 'saved' && hasSavedLayout ? 'saved' : (layout === 'saved' ? 'dagre' : layout);
+  const algorithmLayout = layoutMode === 'saved' ? 'dagre' : layoutMode;
+  const shouldApplySavedLayout = layoutMode === 'saved';
+  const prevLayoutRef = useRef<string>(layoutMode);
+  const prevSavedLayoutSignatureRef = useRef<string>('');
+  // Signature of the layout this graph just captured from the screen. When it
+  // comes back as savedLayout the nodes are already there: no re-layout.
+  const selfSavedSignatureRef = useRef<string>('');
+  const onSaveLayoutRef = useRef(onSaveLayout);
+  onSaveLayoutRef.current = onSaveLayout;
+  const layoutSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const flushLayoutSaveRef = useRef<() => void>(() => {});
+  // The save callback is bound to one slice. When it changes, another slice
+  // is about to be shown: send any pending save for the previous one first.
+  const prevOnSaveLayoutRef = useRef(onSaveLayout);
+  if (prevOnSaveLayoutRef.current !== onSaveLayout) {
+    prevOnSaveLayoutRef.current = onSaveLayout;
+    flushLayoutSaveRef.current();
+  }
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [showComponents, setShowComponents] = useState(true);
   const showComponentsRef = useRef(showComponents);
@@ -752,7 +845,40 @@ export default React.memo(function CytoscapeGraph({
       positionComponentsForVm(cy, vmId, comps.toArray());
     });
 
+    // Remember where the user put things. Saved a moment after the drag ends
+    // so dragging several nodes in a row costs one request.
+    // The positions and the save callback are both taken when the drag ends,
+    // not when the timer fires: by then another slice may be on screen, and
+    // saving its auto-layout (or these positions under its name) would be wrong.
+    let pendingSave: { layout: SliceTopologyLayout; save: NonNullable<typeof onSaveLayout> } | null = null;
+    const saveLayoutNow = () => {
+      layoutSaveTimerRef.current = null;
+      const pending = pendingSave;
+      pendingSave = null;
+      if (!pending) return;
+      Promise.resolve(pending.save(pending.layout)).catch(() => { /* reported by the host */ });
+    };
+    flushLayoutSaveRef.current = () => {
+      if (layoutSaveTimerRef.current) {
+        clearTimeout(layoutSaveTimerRef.current);
+        saveLayoutNow();
+      }
+    };
+    cy.on('dragfree', 'node', (e: any) => {
+      const save = onSaveLayoutRef.current;
+      if (!save) return;
+      if (e.target.hasClass('component')) return;
+      const captured = captureLayout(cy);
+      if (Object.keys(captured.positions).length === 0) return;
+      selfSavedSignatureRef.current = layoutSignature(captured);
+      pendingSave = { layout: captured, save };
+      if (layoutSaveTimerRef.current) clearTimeout(layoutSaveTimerRef.current);
+      layoutSaveTimerRef.current = setTimeout(saveLayoutNow, LAYOUT_SAVE_DEBOUNCE_MS);
+    });
+
     return () => {
+      // Navigating away right after a drag must not lose it.
+      flushLayoutSaveRef.current();
       cy.destroy();
       cyRef.current = null;
     };
@@ -925,8 +1051,21 @@ export default React.memo(function CytoscapeGraph({
 
     // Determine whether we can do a stable in-place update:
     // preserveLayout is requested AND the graph already has elements AND layout algorithm hasn't changed
-    const layoutChanged = layout !== prevLayoutRef.current;
-    prevLayoutRef.current = layout;
+    const savedSignature = layoutSignature(savedLayout);
+    const savedLayoutChanged = savedSignature !== prevSavedLayoutSignatureRef.current;
+    prevSavedLayoutSignatureRef.current = savedSignature;
+    // Entering "saved" because of a drag this graph just saved is not a layout
+    // change: the nodes are already where the saved layout puts them.
+    const enteredSavedFromOwnDrag = layoutMode === 'saved'
+      && prevLayoutRef.current !== 'saved'
+      && savedSignature === selfSavedSignatureRef.current;
+    const layoutChanged = layoutMode !== prevLayoutRef.current && !enteredSavedFromOwnDrag;
+    prevLayoutRef.current = layoutMode;
+    // With saved positions the algorithm only fills gaps; animating it and
+    // then snapping to the saved positions would make the graph jump twice.
+    const layoutOptions = shouldApplySavedLayout
+      ? { ...(LAYOUTS[algorithmLayout] || LAYOUTS.dagre), animate: false }
+      : (LAYOUTS[algorithmLayout] || LAYOUTS.dagre);
     const canPreserve = preserveLayout && !layoutChanged && prevGraphRef.current && cy.elements().length > 0;
 
     if (canPreserve) {
@@ -985,16 +1124,24 @@ export default React.memo(function CytoscapeGraph({
       // nodes such as facility ports are placed on the visible canvas.
       if (topologyChanged) {
         const layoutElements = cy.elements().not('.component');
-        const lay = layoutElements.layout(LAYOUTS[layout] || LAYOUTS.dagre);
+        const lay = layoutElements.layout(layoutOptions);
         lay.on('layoutstop', () => {
+          if (shouldApplySavedLayout) applySavedLayout(cy, savedLayout);
           if (showComponentsRef.current) {
             positionComponentsAtVmEdge(cy);
           }
           setTimeout(() => cy.fit(undefined, 30), 100);
         });
         lay.run();
-      } else if (showComponentsRef.current) {
-        positionComponentsAtVmEdge(cy);
+      } else {
+        // A layout saved elsewhere (another tab) arrived; our own save is
+        // already on screen and re-applying it is a no-op.
+        if (shouldApplySavedLayout && savedLayoutChanged && savedSignature !== selfSavedSignatureRef.current) {
+          applySavedLayout(cy, savedLayout);
+        }
+        if (showComponentsRef.current) {
+          positionComponentsAtVmEdge(cy);
+        }
       }
     } else {
       // --- Full rebuild: remove everything and re-layout ---
@@ -1016,8 +1163,9 @@ export default React.memo(function CytoscapeGraph({
 
       // Run layout on non-component elements; then position components at VM edges
       const layoutElements = cy.elements().not('.component');
-      const lay = layoutElements.layout(LAYOUTS[layout] || LAYOUTS.dagre);
+      const lay = layoutElements.layout(layoutOptions);
       lay.on('layoutstop', () => {
+        if (shouldApplySavedLayout) applySavedLayout(cy, savedLayout);
         if (showComponentsRef.current) {
           positionComponentsAtVmEdge(cy);
         }
@@ -1028,7 +1176,7 @@ export default React.memo(function CytoscapeGraph({
 
     prevGraphRef.current = graph;
     prevElementIdsRef.current = nextElementIds;
-  }, [graph, chameleonGraph, layout, preserveLayout]);
+  }, [graph, chameleonGraph, layoutMode, algorithmLayout, shouldApplySavedLayout, savedLayout, preserveLayout]);
 
   // Apply boot config status classes to VM nodes
   useEffect(() => {
@@ -1171,6 +1319,12 @@ export default React.memo(function CytoscapeGraph({
     setMenu(null);
   };
 
+  // A single FABNetv4Ext/FABNetv6Ext network: public IPs can be requested.
+  const singleExtNetwork = selectedWithRuntime.length === 1
+    && selectedWithRuntime[0].element_type === 'network'
+    && isExtNetworkType(selectedWithRuntime[0].type)
+    ? selectedWithRuntime[0] : null;
+
   const handleTerminal = () => {
     const terminalTargets = menu?.sliceName ? sliceVmsWithIp : terminalTargetsForMenu;
     if (terminalTargets.length > 0) {
@@ -1196,7 +1350,8 @@ export default React.memo(function CytoscapeGraph({
       <div className="cytoscape-container" ref={containerRef} data-help-id="topology.graph" data-testid="topology-graph" />
       <div className="graph-controls" data-testid="topology-controls">
         <label>Layout:</label>
-        <InAppSelect value={layout} onChange={(e) => onLayoutChange(e.target.value)} data-help-id="topology.layout" data-testid="topology-layout-select">
+        <InAppSelect value={layoutMode} onChange={(e) => onLayoutChange(e.target.value)} data-help-id="topology.layout" data-testid="topology-layout-select">
+          {hasSavedLayout && <option value="saved" title="Your own arrangement: where you last dragged the nodes. Kept for this slice.">my layout</option>}
           <option value="dagre" title="Hierarchical layout — best for tree topologies">dagre</option>
           <option value="cola" title="Force-directed layout — good for general topologies">cola</option>
           <option value="breadthfirst" title="Tree layout from root — good for hierarchical networks">breadthfirst</option>
@@ -1262,6 +1417,14 @@ export default React.memo(function CytoscapeGraph({
           }}>
             ↻ Run Post-Boot Config
           </button>
+          {sliceVmsWithIp.length > 0 && (
+            <button className="graph-context-menu-item" data-testid="topology-context-slice-ssh-keys" onClick={() => {
+              onContextActionRef.current({ type: 'manage-ssh-keys', elements: [], sliceNames: [menu.sliceName!] });
+              setMenu(null);
+            }}>
+              {'\u26BF'} SSH Key Access (all VMs)…
+            </button>
+          )}
         </div>
       )}
       {menu && !menu.sliceName && (
@@ -1301,6 +1464,22 @@ export default React.memo(function CytoscapeGraph({
               setMenu(null);
             }}>
               ▸ Open in Web Apps
+            </button>
+          )}
+          {vmsWithIp.length > 0 && (
+            <button className="graph-context-menu-item" data-testid="topology-context-ssh-keys" onClick={() => {
+              onContextAction({ type: 'manage-ssh-keys', elements: vmsWithIp });
+              setMenu(null);
+            }}>
+              {'\u26BF'} SSH Key Access{vmsWithIp.length > 1 ? ` (${vmsWithIp.length})` : ''}…
+            </button>
+          )}
+          {singleExtNetwork && (
+            <button className="graph-context-menu-item" data-testid="topology-context-public-ips" onClick={() => {
+              onContextAction({ type: 'request-public-ip', elements: [singleExtNetwork], networkName: singleExtNetwork.name });
+              setMenu(null);
+            }}>
+              {'\u2295'} Public IPs…
             </button>
           )}
           {vmComponents.length > 0 && vmsWithIp.length > 0 && (

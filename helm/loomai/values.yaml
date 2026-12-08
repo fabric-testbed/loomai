@@ -112,11 +112,73 @@ singleuser:
   startTimeout: 300
   profileList: []
 
+# Encryption at rest for secrets in each user's settings.json (LLM API keys,
+# Langfuse/Chameleon/SPHERE credentials). Off by default. When enabled, every
+# user pod gets LOOMAI_SECRET_KEY from an existing Kubernetes Secret (never from
+# the user PVC or the hub ConfigMap). Create it first, in the release namespace:
+#   kubectl -n <namespace> create secret generic loomai-secret-at-rest \
+#     --from-literal=LOOMAI_SECRET_KEY="$(openssl rand -base64 48)"
+# Losing or changing the value makes stored secrets read as empty (users must
+# re-enter them). Protects against volume/snapshot/backup leaks only, not
+# against code running in the user's own container. See docs/KUBERNETES.md.
+secrets:
+  atRest:
+    enabled: false
+    existingSecret: ""          # e.g. loomai-secret-at-rest
+    key: LOOMAI_SECRET_KEY      # key within existingSecret
+
 cull:
   enabled: true
-  timeout: 28800
-  every: 600
-  maxAge: 86400
+  # A session is stopped after this long with no user activity in the page and
+  # no running job. The page warns the user with a countdown first.
+  timeout: 7200        # 2 h
+  # How often the hub checks; a stop can be this late after its deadline.
+  every: 120
+  # A session older than this is stopped at its next lull (maxAgeIdleGrace
+  # without activity). It is never stopped while in use.
+  maxAge: 86400        # 24 h
+  maxAgeIdleGrace: 900 # 15 min
+  # A running job (weave run, submit, assistant job) keeps a session alive at
+  # most this long after the user was last active.
+  busyMax: 43200       # 12 h
+  # Fixed lifetime for sessions on an image that predates activity reporting.
+  legacyTimeout: 28800 # 8 h
+
+# Archive idle user home volumes to GCS and restore them on the next spawn.
+# See docs/HOME_ARCHIVE.md. Requires the one-time GCP setup in
+# archiver/deploy/gcp-setup.sh (bucket + the key Secret below).
+homeArchive:
+  # Restore archived homes on spawn and serve the archiver candidates API.
+  enabled: false
+  bucket: ""
+  idleDays: 365
+  apiToken: ""      # auto-generated if empty
+  image:
+    name: kthare10/loomai-home-archiver
+    tag: "0.1.2"
+    pullPolicy: IfNotPresent
+  serviceAccount:
+    name: home-archiver
+  # Secret (created by gcp-setup.sh, not by this chart) holding key.json for
+  # the GCS service account. Mounted only by archiver and restore pods.
+  keySecret: home-archiver-gcp-key
+  cronJob:
+    enabled: false
+    # Weekly, so a user warned by email is archived 30-37 days later.
+    schedule: "0 6 * * 1"
+    dryRun: true            # report only; set false once a dry run has been reviewed
+    limit: 0                # max volumes per run, 0 = no limit
+  # Email notices: a warning warnDays before archiving and a notice after.
+  # On only when the smtpSecret exists (keys: host, port, username, password,
+  # from, reply_to); addresses come from the FABRIC Core API with the hub's
+  # token. Once on, nobody is archived without a warning sent warnDays earlier.
+  notify:
+    # Public hub URL used in the emails (e.g. https://loomai.fabric-testbed.net).
+    # Required: email stays off while it is empty.
+    hubUrl: ""
+    smtpSecret: home-archiver-smtp
+    warnDays: 30
+    maxWarnings: 200        # warnings sent per run
 
 scheduling:
   imagePuller:
@@ -181,3 +243,52 @@ ingress:
 
 global:
   safeToShowValues: false
+
+# OpenTelemetry (design: spec 10). Off by default. When enabled, a collector
+# runs in the release namespace, every singleuser backend exports OTLP to it,
+# and the collector enforces the attribute allowlist in files/otel-collector-config.yaml
+# before forwarding traces to `tracesBackend` and exposing metrics for Prometheus.
+observability:
+  enabled: false
+  collector:
+    image:
+      name: otel/opentelemetry-collector-contrib
+      tag: "0.120.0"
+    replicas: 1
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+    # OTLP/HTTP endpoint that receives traces after the allowlist (Tempo, Jaeger, ...).
+    tracesBackend: http://tempo:4318
+    # Annotate the collector Service for Prometheus scraping of derived metrics (port 8889).
+    prometheusScrapeAnnotations: true
+  # Push traces and metrics to a remote OTLP/HTTP receiver (e.g. Tempo +
+  # Prometheus behind a token-checking nginx). endpoint is the base URL; the
+  # collector appends /v1/traces and /v1/metrics. Give the token inline (a Secret
+  # is rendered) or name an existing Secret with key "token".
+  remote:
+    endpoint: ""
+    token: ""
+    existingSecret: ""
+  # Langfuse relay for consented assistant conversation capture
+  # (backend/app/langfuse_capture.py). The collector receives the assistant's
+  # Langfuse spans on a separate port (4319) and forwards them with the keys;
+  # user pods never see the keys. existingSecret must hold public_key and
+  # secret_key. Requires observability.enabled.
+  langfuse:
+    enabled: false
+    host: ""            # e.g. https://langfuse.example.org (no trailing /api)
+    existingSecret: ""
+  # The hub exposes GET /hub/metrics (Prometheus text format: users, active users,
+  # running servers). Set hubMetrics.token to require `Authorization: Bearer <token>`.
+  hubMetrics:
+    scrapeAnnotations: true
+    token: ""
+  # Environment injected into every singleuser backend (merged over singleuser.extraEnv).
+  sampler: parentbased_traceidratio
+  samplerArg: "1.0"
+  environment: hub

@@ -125,7 +125,8 @@ def test_sync_harness_defaults_renders_fresh_workspace(tmp_path: Path) -> None:
         assert policy["edit"] == "allow"
         assert policy["loomai_harness_*"] == "allow"
         assert policy["loomai_harness_delete_*"] == "ask"
-        assert policy["bash"]["*"] == "allow"
+        # ai.harness_command_approval defaults on: every shell command asks.
+        assert policy["bash"]["*"] == "ask"
         assert policy["bash"]["rm -rf *"] == "ask"
         assert policy["bash"]["git push --force*"] == "ask"
         assert policy["mcp"]["loomai_harness_*"] == "allow"

@@ -1,0 +1,44 @@
+/* Session notices under the title bar (SessionStatusBanner). */
+.session-status-banner {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 9000;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: min(760px, calc(100vw - 32px));
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--fabric-text);
+  background: var(--fabric-white);
+  border: 1px solid var(--fabric-border-solid);
+  box-shadow: 0 8px 24px rgba(13, 21, 32, 0.24);
+}
+.session-status-banner.warn { border-left: 4px solid var(--fabric-warning, #ff8542); }
+.session-status-banner.error { border-left: 4px solid var(--fabric-coral, #e25241); }
+.session-status-banner button {
+  flex: none;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--fabric-border-solid);
+  background: transparent;
+  color: var(--fabric-text);
+  font-size: 12px;
+  cursor: pointer;
+}
+.session-status-countdown {
+  font-variant-numeric: tabular-nums;
+}
+.session-status-banner button.primary {
+  background: var(--fabric-primary);
+  border-color: var(--fabric-primary);
+  color: #fff;
+}
+.session-status-banner button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}

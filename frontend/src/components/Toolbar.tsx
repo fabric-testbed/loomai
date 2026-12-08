@@ -85,13 +85,17 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
   };
 
   // Derive display name from selected ID
-  const selectedName = props.slices.find(s => s.id === props.selectedSlice)?.name || '';
+  const selectedSummary = props.slices.find(s => s.id === props.selectedSlice);
+  const selectedName = selectedSummary?.name || '';
+  // Another project member's slice: viewable, never modified from here.
+  const readOnly = !!selectedSummary?.read_only;
+  const readOnlyTip = `Owned by ${selectedSummary?.owner_email || 'another project member'} \u2014 read-only in LoomAI`;
 
   const isDraft = props.sliceState === 'Draft';
   const canSubmit = isDraft || props.dirty;
   const hasSlice = !!props.selectedSlice && !!props.sliceState;
   const isTerminal = TERMINAL_STATES.has(props.sliceState);
-  const hasTerminalSlices = props.slices.some(s => TERMINAL_STATES.has(s.state));
+  const hasTerminalSlices = props.slices.some(s => !s.read_only && TERMINAL_STATES.has(s.state));
 
 
   return (
@@ -137,10 +141,14 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
           </button>
           {sliceDropOpen && (() => {
             const q = sliceFilter.toLowerCase();
-            const activeSlices = props.slices.filter((s) => s.state !== 'Draft' && !TERMINAL_STATES.has(s.state) && s.name.toLowerCase().includes(q));
-            const terminalSlices = props.slices.filter((s) => TERMINAL_STATES.has(s.state) && s.name.toLowerCase().includes(q));
-            const draftSlices = props.slices.filter((s) => s.state === 'Draft' && s.name.toLowerCase().includes(q));
-            const hasResults = activeSlices.length > 0 || terminalSlices.length > 0 || draftSlices.length > 0;
+            const matches = (s: SliceSummary) =>
+              s.name.toLowerCase().includes(q) || (!!s.owner_email && s.owner_email.toLowerCase().includes(q));
+            const own = props.slices.filter((s) => !s.read_only);
+            const activeSlices = own.filter((s) => s.state !== 'Draft' && !TERMINAL_STATES.has(s.state) && matches(s));
+            const terminalSlices = own.filter((s) => TERMINAL_STATES.has(s.state) && matches(s));
+            const draftSlices = own.filter((s) => s.state === 'Draft' && matches(s));
+            const projectSlices = props.slices.filter((s) => s.read_only && matches(s));
+            const hasResults = activeSlices.length > 0 || terminalSlices.length > 0 || draftSlices.length > 0 || projectSlices.length > 0;
             return (
               <div className="slice-combo-dropdown" data-testid="slice-selector-options">
                 {props.selectedSlice && !sliceFilter && (
@@ -184,6 +192,34 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
                         </button>
                       );
                     })}
+                  </>
+                )}
+                {projectSlices.length > 0 && (
+                  <>
+                    <div className="slice-combo-group-label">Project Members&apos; Slices (read-only)</div>
+                    {projectSlices.map((s) => (
+                      <button
+                        key={s.id}
+                        className={`slice-combo-option slice-combo-option-shared ${s.id === props.selectedSlice ? 'active' : ''}`}
+                        data-testid="slice-selector-option"
+                        data-slice-id={s.id}
+                        data-slice-name={s.name}
+                        data-slice-state={s.state}
+                        data-read-only="true"
+                        title={`Owned by ${s.owner_email || 'another project member'}`}
+                        onClick={() => {
+                          props.onSelectSlice(s.id);
+                          setSliceDropOpen(false);
+                          setSliceFilter('');
+                        }}
+                      >
+                        <span className="slice-combo-name">
+                          {s.name}
+                          {s.owner_email && <span className="slice-combo-owner"> \u00B7 {s.owner_email}</span>}
+                        </span>
+                        <span className={`slice-combo-state ${s.state}`}>{s.state}</span>
+                      </button>
+                    ))}
                   </>
                 )}
                 {terminalSlices.length > 0 && (
@@ -254,11 +290,11 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
           </button>
         </Tooltip>
 
-        <Tooltip text={!canSubmit ? 'No pending changes' : props.sliceValid ? 'Submit slice to FABRIC for provisioning' : 'Slice has validation errors'}>
+        <Tooltip text={readOnly ? readOnlyTip : !canSubmit ? 'No pending changes' : props.sliceValid ? 'Submit slice to FABRIC for provisioning' : 'Slice has validation errors'}>
           <button
             className={`toolbar-btn toolbar-btn-submit ${canSubmit ? (props.sliceValid ? 'success' : 'warning') : 'primary'}`}
             onClick={props.onSubmit}
-            disabled={!hasSlice || !canSubmit || props.loading}
+            disabled={!hasSlice || !canSubmit || props.loading || readOnly}
             data-help-id="toolbar.submit"
             data-testid="toolbar-submit-slice"
           >
@@ -267,11 +303,11 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
         </Tooltip>
 
         {props.onRunBootConfig && (
-          <Tooltip text="Run post-boot configuration on all nodes">
+          <Tooltip text={readOnly ? readOnlyTip : 'Run post-boot configuration on all nodes'}>
             <button
               className="toolbar-btn toolbar-btn-boot-config"
               onClick={props.onRunBootConfig}
-              disabled={!props.selectedSlice || props.bootConfigRunning}
+              disabled={!props.selectedSlice || props.bootConfigRunning || readOnly}
               data-testid="toolbar-run-boot-config"
             >
               {props.bootConfigRunning ? '↻ Running...' : '↻ Boot Config'}
@@ -279,11 +315,11 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
           </Tooltip>
         )}
 
-        <Tooltip text={isDraft ? "Discard this draft" : "Delete this slice from FABRIC"}>
+        <Tooltip text={readOnly ? readOnlyTip : isDraft ? "Discard this draft" : "Delete this slice from FABRIC"}>
           <button
             className="toolbar-btn toolbar-btn-delete danger"
             onClick={() => setConfirmingDelete(true)}
-            disabled={!hasSlice || props.loading}
+            disabled={!hasSlice || props.loading || readOnly}
             data-help-id="toolbar.delete"
             data-testid="toolbar-delete-slice"
           >
@@ -291,11 +327,11 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
           </button>
         </Tooltip>
 
-        <Tooltip text="Clone this slice as a new draft">
+        <Tooltip text={readOnly ? readOnlyTip : 'Clone this slice as a new draft'}>
           <button
             className="toolbar-btn toolbar-btn-clone"
             onClick={() => { setCloneName(`${selectedName}-copy`); setCloning(true); }}
-            disabled={!hasSlice || props.loading}
+            disabled={!hasSlice || props.loading || readOnly}
             data-help-id="toolbar.clone"
             data-testid="toolbar-clone-slice"
           >
@@ -303,7 +339,7 @@ export default React.memo(function Toolbar(props: ToolbarProps) {
           </button>
         </Tooltip>
 
-        {hasSlice && isTerminal && (
+        {hasSlice && isTerminal && !readOnly && (
           <Tooltip text="Archive this slice (hide from list)">
             <button
               className="toolbar-btn toolbar-btn-archive"

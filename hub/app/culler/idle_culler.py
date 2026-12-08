@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
+from app.culler.policy import cull_deadline
 from app.db.models import Server, User
 from app.proxy.chp_client import delete_route
 from app.spawner.kubespawner import stop_user_pod
@@ -19,6 +20,11 @@ from app.spawner.pod_template import sanitize_username
 logger = logging.getLogger(__name__)
 
 _culler_task: asyncio.Task | None = None
+
+
+def _same(column, value):
+    """SQL condition: the column still holds the value we read (NULL-safe)."""
+    return column.is_(None) if value is None else column == value
 
 
 async def _cull_once(session_maker: async_sessionmaker) -> None:
@@ -34,30 +40,21 @@ async def _cull_once(session_maker: async_sessionmaker) -> None:
         result = await db.execute(stmt)
         rows = result.all()
 
+    policy = settings.cull_policy
     for server, user in rows:
-        should_cull = False
+        deadline = cull_deadline(
+            server.started_at, server.last_activity, server.last_busy, policy,
+            activity_reported=bool(server.activity_reported),
+        )
+        should_cull = deadline is not None and now >= deadline.at
         reason = ""
-
-        # Check max age
-        if server.started_at:
-            age = (now - server.started_at).total_seconds()
-            if age > settings.CULL_MAX_AGE:
-                should_cull = True
-                reason = f"max age exceeded ({age:.0f}s > {settings.CULL_MAX_AGE}s)"
-
-        # Check idle timeout
-        if not should_cull and server.last_activity:
-            idle = (now - server.last_activity).total_seconds()
-            if idle > settings.CULL_TIMEOUT:
-                should_cull = True
-                reason = f"idle timeout ({idle:.0f}s > {settings.CULL_TIMEOUT}s)"
-
-        # If no last_activity recorded, use started_at as fallback
-        if not should_cull and not server.last_activity and server.started_at:
-            idle = (now - server.started_at).total_seconds()
-            if idle > settings.CULL_TIMEOUT:
-                should_cull = True
-                reason = f"no activity since start ({idle:.0f}s > {settings.CULL_TIMEOUT}s)"
+        if should_cull:
+            overdue = (now - deadline.at).total_seconds()
+            reason = {
+                "idle": f"idle for more than {policy.idle_timeout}s",
+                "max_age": f"older than {policy.max_age}s and idle",
+                "legacy": f"no activity reporting; {policy.legacy_timeout}s since start",
+            }.get(deadline.reason, deadline.reason) + f" (deadline passed {overdue:.0f}s ago)"
 
         if should_cull:
             logger.info(
@@ -66,6 +63,32 @@ async def _cull_once(session_maker: async_sessionmaker) -> None:
                 server.pod_name,
                 reason,
             )
+            # Claim the server before stopping it. The rows above were read a
+            # moment ago (and earlier servers in this pass may have taken a
+            # while to stop); if the user or a job reported since, the claim
+            # finds changed timestamps, matches nothing, and the server lives.
+            # Once claimed it is no longer "ready", so a report that arrives
+            # after this point is answered with "not running" instead of
+            # looking like it saved a session that is already going down.
+            async with session_maker() as db:
+                claimed = await db.execute(
+                    update(Server)
+                    .where(
+                        Server.id == server.id,
+                        Server.state == server.state,
+                        _same(Server.last_activity, server.last_activity),
+                        _same(Server.last_busy, server.last_busy),
+                    )
+                    .values(state="stopping")
+                )
+                await db.commit()
+            if claimed.rowcount != 1:
+                logger.info(
+                    "Not culling server for user %s: activity arrived since it was checked",
+                    user.username,
+                )
+                continue
+
             try:
                 # Stop the pod
                 await stop_user_pod(user.username)
@@ -90,15 +113,29 @@ async def _cull_once(session_maker: async_sessionmaker) -> None:
 
             except Exception:
                 logger.exception("Error culling server for user %s", user.username)
+                # Release the claim so the next pass tries again; left as
+                # "stopping" the server would never be looked at again.
+                try:
+                    async with session_maker() as db:
+                        await db.execute(
+                            update(Server)
+                            .where(Server.id == server.id, Server.state == "stopping")
+                            .values(state=server.state)
+                        )
+                        await db.commit()
+                except Exception:
+                    logger.exception("Could not release cull claim for user %s", user.username)
 
 
 async def _culler_loop(session_maker: async_sessionmaker) -> None:
     """Run the culler in a loop."""
     logger.info(
-        "Idle culler started (every=%ds, timeout=%ds, max_age=%ds)",
+        "Idle culler started (every=%ds, idle=%ds, max_age=%ds when idle %ds, busy_max=%ds)",
         settings.CULL_EVERY,
         settings.CULL_TIMEOUT,
         settings.CULL_MAX_AGE,
+        settings.CULL_MAX_AGE_IDLE_GRACE,
+        settings.CULL_BUSY_MAX,
     )
     while True:
         try:

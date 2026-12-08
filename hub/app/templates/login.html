@@ -2,12 +2,195 @@
 
 {% block title %}Sign In - LoomAI Hub{% endblock %}
 
-{% block content %}
-<div style="display: flex; align-items: center; justify-content: center; min-height: 60vh;">
-    <div class="card" style="text-align: center; max-width: 440px; width: 100%;">
-        <div style="margin-bottom: 24px;">
+{% block extra_head %}
+<style>
+    body { background: #0f1b2d; }
+
+    .signin-page {
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        background: #0f1b2d;
+        color: #e8eef6;
+    }
+    .signin-page a { color: #7cc8ec; }
+    .signin-page a:hover { color: #b3e0f5; }
+
+    /* Header */
+    .signin-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px 24px;
+        padding: 20px 40px;
+        border-bottom: 1px solid #1f3048;
+    }
+    .signin-brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        flex-wrap: wrap;
+    }
+    .signin-brand svg { display: block; }
+    .signin-powered {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding-left: 12px;
+        border-left: 1px solid #2a3f5c;
+        font-size: 12px;
+        color: #8fa6c0;
+    }
+    .signin-powered img { height: 22px; display: block; }
+    .signin-powered .fabric-fallback { font-weight: 700; color: #e8eef6; }
+    .signin-nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px 24px;
+        font-size: 14px;
+    }
+    .signin-nav a { text-decoration: none; }
+    .signin-nav a:hover { text-decoration: underline; }
+
+    /* Main two-column layout */
+    .signin-main {
+        flex: 1;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 400px);
+        gap: 56px;
+        align-items: center;
+        width: 100%;
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 56px 40px;
+    }
+    .signin-intro { display: flex; flex-direction: column; gap: 28px; min-width: 0; }
+    .signin-eyebrow {
+        font-size: 13px;
+        font-weight: 600;
+        letter-spacing: 2px;
+        color: #7aaac8;
+        margin-bottom: 14px;
+    }
+    .signin-intro h1 {
+        font-size: 44px;
+        line-height: 1.12;
+        font-weight: 700;
+        letter-spacing: -1px;
+        margin-bottom: 14px;
+    }
+    .signin-lede {
+        font-size: 17px;
+        line-height: 1.6;
+        color: #b6c6d8;
+        max-width: 600px;
+    }
+    .signin-features {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 16px;
+    }
+    .signin-feature {
+        display: flex;
+        gap: 12px;
+        padding: 16px;
+        background: #15253b;
+        border: 1px solid #22385a;
+        border-radius: 10px;
+    }
+    .signin-feature svg { flex-shrink: 0; }
+    .signin-feature h3 { font-size: 15px; font-weight: 600; margin-bottom: 4px; }
+    .signin-feature p { font-size: 13px; line-height: 1.5; color: #a9bbcf; }
+
+    /* Sign-in card */
+    .signin-card {
+        background: #f7fafc;
+        color: #13233a;
+        border-radius: 14px;
+        padding: 32px;
+        display: flex;
+        flex-direction: column;
+        gap: 20px;
+        min-width: 0;
+    }
+    .signin-card h2 { font-size: 22px; font-weight: 700; margin-bottom: 6px; }
+    .signin-card .signin-sub { font-size: 14px; line-height: 1.5; color: #4a5d75; }
+    .signin-card .signin-btn {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        min-height: 48px;
+        padding: 12px 24px;
+        background: #1f6a8c;
+        color: #ffffff;
+        border-radius: 8px;
+        font-size: 16px;
+        font-weight: 600;
+        text-decoration: none;
+    }
+    .signin-card .signin-btn:hover,
+    .signin-card .signin-btn:focus-visible { background: #17536e; color: #ffffff; }
+    .signin-needs {
+        border-top: 1px solid #dde5ee;
+        padding-top: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        font-size: 13px;
+        line-height: 1.5;
+        color: #4a5d75;
+    }
+    .signin-needs h3 { font-size: 13px; font-weight: 600; color: #13233a; }
+    .signin-card a:not(.signin-btn) { color: #1f6a8c; font-weight: 600; }
+    .signin-card a:not(.signin-btn):hover { color: #17536e; }
+    .signin-privacy {
+        display: flex;
+        gap: 10px;
+        padding: 14px;
+        background: #eef4f9;
+        border-radius: 8px;
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: #33475f;
+    }
+    .signin-privacy svg { flex-shrink: 0; margin-top: 1px; }
+
+    /* Footer */
+    .signin-footer {
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px 24px;
+        padding: 18px 40px;
+        border-top: 1px solid #1f3048;
+        font-size: 12.5px;
+        color: #8fa6c0;
+    }
+
+    @media (max-width: 900px) {
+        .signin-main { grid-template-columns: minmax(0, 1fr); align-content: start; gap: 40px; padding: 40px 24px; }
+        .signin-card { max-width: 480px; width: 100%; justify-self: center; }
+        .signin-intro h1 { font-size: 34px; }
+        .signin-header, .signin-footer { padding-left: 24px; padding-right: 24px; }
+    }
+    @media (max-width: 560px) {
+        .signin-main { padding: 28px 16px; }
+        .signin-header, .signin-footer { padding-left: 16px; padding-right: 16px; }
+        .signin-features { grid-template-columns: minmax(0, 1fr); }
+        .signin-intro h1 { font-size: 28px; }
+        .signin-lede { font-size: 16px; }
+        .signin-card { padding: 24px; }
+    }
+</style>
+{% endblock %}
+
+{% block page %}
+<div class="signin-page">
+    <header class="signin-header">
+        <div class="signin-brand">
             <!-- LoomAI logo (inline SVG for dark background) -->
-            <svg width="260" height="80" viewBox="0 0 480 120" xmlns="http://www.w3.org/2000/svg" style="margin-bottom: 16px;">
+            <svg width="150" height="38" viewBox="12 12 330 96" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LoomAI">
               <rect x="16" y="16" width="88" height="88" rx="14" fill="#1c2e4a"/>
               <rect x="45.5" y="25.7" width="29.1" height="18.3" rx="4.0" fill="#27aae1"/>
               <rect x="25.7" y="50.9" width="68.6" height="18.3" rx="4.0" fill="#27aae1"/>
@@ -19,33 +202,87 @@
               <rect x="76.1" y="70.7" width="18.3" height="23.6" rx="4.0" fill="#4cc4f0"/>
               <circle cx="60.0" cy="60.0" r="4.4" fill="#e8f0f8"/>
               <line x1="118" y1="20" x2="118" y2="100" stroke="#27aae1" stroke-width="1.5" opacity="0.3"/>
-              <text x="134" y="72" font-size="46" font-weight="700" letter-spacing="-1.5" fill="#ffffff" font-family="'Inter','Helvetica Neue',Arial,sans-serif">Loom<tspan fill="#27aae1">AI</tspan></text>
-              <text x="136" y="91" font-size="9.5" letter-spacing="3" fill="#7aaac8" font-family="'Inter','Helvetica Neue',Arial,sans-serif">WEAVE · BUILD · DISCOVER</text>
+              <text x="134" y="78" font-size="46" font-weight="700" letter-spacing="-1.5" fill="#ffffff" font-family="'Inter','Helvetica Neue',Arial,sans-serif">Loom<tspan fill="#27aae1">AI</tspan></text>
             </svg>
-            <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 16px;">
-                Sign in with your FABRIC identity to launch your personal LoomAI environment.
-            </p>
-            <!-- FABRIC logo -->
-            <div style="display: flex; align-items: center; justify-content: center; gap: 8px; opacity: 0.7;">
-                <span style="font-size: 11px; color: var(--text-secondary); letter-spacing: 1px;">POWERED BY</span>
+            <div class="signin-powered">
+                <span>Powered by</span>
                 <img src="{{ hub_prefix }}/static/img/fabric-logo-light.png"
                      alt="FABRIC"
-                     style="height: 28px;"
-                     onerror="this.textContent='FABRIC'; this.style.cssText='font-size:14px; font-weight:700; color:var(--fabric-primary);'">
+                     onerror="this.style.display='none'; this.nextElementSibling.hidden=false;">
+                <span class="fabric-fallback" hidden>FABRIC</span>
             </div>
         </div>
+        <nav class="signin-nav" aria-label="Resources">
+            <a href="https://learn.fabric-testbed.net" target="_blank" rel="noopener">Knowledge Base</a>
+            <a href="https://github.com/fabric-testbed/loomai" target="_blank" rel="noopener">Run it locally</a>
+            <a href="https://doi.org/10.1145/3785462.3815878" target="_blank" rel="noopener">Cite LoomAI</a>
+        </nav>
+    </header>
 
-        <a href="{{ hub_prefix }}/login/start" class="btn btn-primary" style="display: block; padding: 14px 24px; font-size: 16px;">
-            Sign in with CILogon
-        </a>
+    <main class="signin-main">
+        <section class="signin-intro">
+            <div>
+                <p class="signin-eyebrow">WEAVE · BUILD · DISCOVER</p>
+                <h1>Design, deploy and automate experiments on FABRIC, in your browser.</h1>
+                <p class="signin-lede">A personal workspace with a visual topology editor, an AI assistant that knows FABRIC, packaged experiments you can share, and JupyterLab. Nothing to install.</p>
+            </div>
+            <div class="signin-features">
+                <div class="signin-feature">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#27aae1" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="5" cy="6" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M7 7.5l3.5 8.5M17 7.5l-3.5 8.5M7.5 6h9"/></svg>
+                    <div>
+                        <h3>Visual topology editor</h3>
+                        <p>Draw nodes, NICs, GPUs and networks; submit with one click.</p>
+                    </div>
+                </div>
+                <div class="signin-feature">
+                    <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 3Q10.8 9.2 17 10Q10.8 10.8 10 17Q9.2 10.8 3 10Q9.2 9.2 10 3Z" fill="#27aae1"/><path d="M18 14Q18.4 17.1 21.5 17.5Q18.4 17.9 18 21Q17.6 17.9 14.5 17.5Q17.6 17.1 18 14Z" fill="#27aae1"/></svg>
+                    <div>
+                        <h3>AI assistant</h3>
+                        <p>Finds resources, builds slices and explains failures. Free FABRIC-hosted models.</p>
+                    </div>
+                </div>
+                <div class="signin-feature">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#27aae1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/></svg>
+                    <div>
+                        <h3>Weaves and Marketplace</h3>
+                        <p>Run packaged experiments end to end; publish your own.</p>
+                    </div>
+                </div>
+                <div class="signin-feature">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#27aae1" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+                    <div>
+                        <h3>JupyterLab and terminals</h3>
+                        <p>Notebooks with FABlib, SSH to your VMs from the browser.</p>
+                    </div>
+                </div>
+            </div>
+        </section>
 
-        <p style="margin-top: 20px; font-size: 12px; color: var(--text-secondary);">
-            You need a FABRIC account and membership in an active project to use LoomAI.
-            <br>
-            Create an account at
-            <a href="https://portal.fabric-testbed.net" target="_blank" style="color: var(--fabric-primary);">portal.fabric-testbed.net</a>,
-            then create or join an active project.
-        </p>
-    </div>
+        <section class="signin-card" aria-labelledby="signin-heading">
+            <div>
+                <h2 id="signin-heading">Sign in</h2>
+                <p class="signin-sub">Use your FABRIC identity. Your workspace starts in about a minute and is kept between sessions.</p>
+            </div>
+
+            <a href="{{ hub_prefix }}/login/start" class="signin-btn">Sign in with CILogon</a>
+
+            <div class="signin-needs">
+                <h3>You need</h3>
+                <p>A FABRIC account and membership in an active project. New to FABRIC?
+                    <a href="https://portal.fabric-testbed.net" target="_blank" rel="noopener">Create an account at portal.fabric-testbed.net</a>,
+                    then create or join a project.</p>
+            </div>
+
+            <div class="signin-privacy">
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#1f6a8c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/></svg>
+                <p>LoomAI records usage data, such as which models and tools are used, under hashed IDs to keep the service running. The text of your assistant conversations is shared only if you turn that on.</p>
+            </div>
+        </section>
+    </main>
+
+    <footer class="signin-footer">
+        <span>LoomAI is open source.</span>
+        <span><a href="https://learn.fabric-testbed.net/forums/" target="_blank" rel="noopener">Questions? FABRIC forums</a></span>
+    </footer>
 </div>
 {% endblock %}

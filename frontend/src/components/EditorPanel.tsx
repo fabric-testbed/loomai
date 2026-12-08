@@ -277,7 +277,9 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
   const hasSiteGroups = sliceData?.nodes.some(n => n.site_group) ?? false;
   const isDraft = sliceData?.state === 'Draft';
   const isTerminal = sliceData?.state !== undefined && ['Dead', 'Closing', 'StableError'].includes(sliceData.state);
-  const isActive = sliceData?.state !== undefined && ['StableOK', 'Active', 'ModifyOK'].includes(sliceData.state);
+  // Another project member's slice: shown for viewing and SSH only.
+  const readOnly = !!sliceData?.read_only;
+  const isActive = !readOnly && sliceData?.state !== undefined && ['StableOK', 'Active', 'ModifyOK'].includes(sliceData.state);
   const handleRunBootConfig = () => {
     if (!sliceName) return;
     if (onRunBootConfig) {
@@ -375,6 +377,14 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
             </div>
           )}
 
+          {readOnly && sliceData && (
+            <div className="editor-read-only-notice" data-testid="slice-read-only-notice">
+              Owned by <strong>{sliceData.owner_email || 'another project member'}</strong>. This slice is
+              read-only in LoomAI. Terminals, files and tunnels work only if the owner has added your
+              slice public key to the VM.
+            </div>
+          )}
+
           {/* Lease renew (active slices) */}
           {isActive && sliceData && (
             <LeaseRenewSection sliceName={sliceName} leaseEnd={sliceData.lease_end} maxLeaseHours={sliceData.max_lease_hours} onSliceUpdated={onSliceUpdated} />
@@ -462,7 +472,7 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
               errorMessages={sliceData?.error_messages}
               tabFilter="fabric"
             />
-            {!isTerminal && <AddSliverMenu onSelect={handleAddSelect} visibleTypes={['node', 'l2network', 'l3network', 'facility-port', 'port-mirror']} />}
+            {!isTerminal && !readOnly && <AddSliverMenu onSelect={handleAddSelect} visibleTypes={['node', 'l2network', 'l3network', 'facility-port', 'port-mirror']} />}
           </div>
 
           <div className="tab-content" data-testid="editor-tab-panel" data-editor-tab-panel="fabric">
@@ -699,7 +709,7 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
               errorMessages={sliceData?.error_messages}
               tabFilter="chameleon"
             />
-            {!isTerminal && <AddSliverMenu onSelect={handleAddSelect} visibleTypes={['chameleon-node', 'chameleon-network', 'chameleon-floating-ip']} chameleonEnabled />}
+            {!isTerminal && !readOnly && <AddSliverMenu onSelect={handleAddSelect} visibleTypes={['chameleon-node', 'chameleon-network', 'chameleon-floating-ip']} chameleonEnabled />}
           </div>
           <div className="tab-content" data-testid="editor-tab-panel" data-editor-tab-panel="chameleon">
             {error && <div style={{ color: 'var(--fabric-coral)', fontSize: 12, marginBottom: 8 }}>{error}</div>}

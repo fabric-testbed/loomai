@@ -9,7 +9,7 @@ test.describe('application shell with mocked APIs', () => {
 
   test('loads the default FABRIC view', async ({ page }) => {
     await expect(page.locator('img[alt="LoomAI"]').first()).toBeVisible();
-    await expect(page.getByRole('button', { name: /View FABRIC/ })).toBeVisible();
+    await expect(page.getByTestId('titlebar-tab-infrastructure')).toHaveAttribute('aria-current', 'page');
   });
 
   test('shows mocked slice data in the FABRIC slice list', async ({ page }) => {

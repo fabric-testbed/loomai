@@ -29,7 +29,7 @@ for _uv_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
     # messages bubble up to root which already has the timestamped formatter.
     _uv_logger.propagate = True
 
-from app.routes import slices, resources, terminal, config, metrics, files, templates, vm_templates, projects, recipes, experiments, http_proxy, tunnels, ai_terminal, ai_chat, ai_agents, ai_rag, ai_mcp, jupyter, artifacts, chameleon, chameleon_files, sphere, trovi, schedule, composite, monitoring
+from app.routes import slices, resources, terminal, config, metrics, files, templates, vm_templates, projects, recipes, experiments, http_proxy, tunnels, ai_terminal, ai_chat, ai_agents, ai_rag, ai_mcp, jupyter, artifacts, chameleon, chameleon_files, sphere, trovi, schedule, composite, monitoring, failures, slice_live_ops
 from app.auth import router as auth_router, AuthMiddleware, is_auth_enabled
 from app.tunnel_manager import get_tunnel_manager
 
@@ -329,6 +329,14 @@ async def lifespan(app: FastAPI):
     _startup_settings()
     _startup_ai_tools()
 
+    # Fix the onboarding-funnel cohort (new vs pre-existing workspace) before
+    # the user can create anything. No-op after the first boot.
+    try:
+        from app import onboarding_metrics
+        onboarding_metrics.initialize()
+    except Exception:
+        logger.debug("onboarding funnel init skipped", exc_info=True)
+
     # Load persisted Chameleon slices
     try:
         from app.routes.chameleon import load_chameleon_slices
@@ -402,6 +410,12 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.warning("Terminal cull failed: %s", e)
             await asyncio.sleep(1800)  # every 30 minutes
+
+    # Hosted only: tell the hub while a job is running so the idle culler does
+    # not stop this pod mid-run (see app/hub_activity.py).
+    async def _hub_activity_loop():
+        from app.hub_activity import report_loop
+        await report_loop()
 
     # Background reservation checker — auto-submit slices when scheduled time arrives
     async def _reservation_checker():
@@ -520,6 +534,7 @@ async def lifespan(app: FastAPI):
             asyncio.create_task(_site_cache_warmer()),
             asyncio.create_task(_claude_config_backup_loop()),
             asyncio.create_task(_terminal_cull_loop()),
+            asyncio.create_task(_hub_activity_loop()),
             asyncio.create_task(_reservation_checker()),
             asyncio.create_task(_auto_provision()),
             asyncio.create_task(_model_discovery()),
@@ -529,6 +544,18 @@ async def lifespan(app: FastAPI):
     for task in background_tasks:
         task.cancel()
     mgr.close_all()
+
+    # Flush telemetry exporters before the connection pools close
+    try:
+        from app.telemetry import shutdown_telemetry
+        shutdown_telemetry()
+    except Exception:
+        pass
+    try:
+        from app.langfuse_capture import shutdown as _langfuse_shutdown
+        _langfuse_shutdown()
+    except Exception:
+        pass
 
     # Close shared httpx connection pools
     try:
@@ -560,10 +587,14 @@ async def lifespan(app: FastAPI):
 _enable_docs = os.environ.get("LOOMAI_ENABLE_DOCS", "").strip() == "1"
 _docs_kwargs = {} if _enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
-app = FastAPI(title="LoomAI API", version="0.9.1", lifespan=lifespan, **_docs_kwargs)
+app = FastAPI(title="LoomAI API", version="0.9.10", lifespan=lifespan, **_docs_kwargs)
 
 from app.error_handler import install_error_handlers
 install_error_handlers(app)
+
+# OpenTelemetry: no-op unless OTEL_EXPORTER_OTLP_ENDPOINT (or LOOMAI_OTEL_CONSOLE) is set.
+from app.telemetry import init_telemetry
+init_telemetry(app)
 
 _DEFAULT_ORIGINS = [
     "http://localhost:3000",
@@ -590,6 +621,7 @@ app.add_middleware(ActorMiddleware)
 
 app.include_router(auth_router)
 app.include_router(slices.router, prefix="/api")
+app.include_router(slice_live_ops.router, prefix="/api")
 app.include_router(resources.router, prefix="/api")
 app.include_router(metrics.router, prefix="/api")
 app.include_router(ai_terminal.router)
@@ -617,6 +649,7 @@ app.include_router(schedule.router, prefix="/api")
 app.include_router(composite.router)
 app.include_router(composite.federated_router)
 app.include_router(monitoring.router)
+app.include_router(failures.router)
 if os.environ.get("LOOMAI_CONTRACT_MODE", "").strip() == "1":
     from app.routes import contract_test
     app.include_router(contract_test.router)

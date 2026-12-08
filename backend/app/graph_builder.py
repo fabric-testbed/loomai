@@ -319,6 +319,7 @@ def build_graph(slice_data: dict) -> dict[str, Any]:
                 "layer": layer,
                 "subnet": net.get("subnet", ""),
                 "gateway": net.get("gateway", ""),
+                "public_ips": ", ".join(net.get("public_ips") or []),
             },
             "classes": net_classes,
         })

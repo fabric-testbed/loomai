@@ -133,3 +133,41 @@ renders empty and the upgrade is rejected with "mountPath: Required value".
 {{- define "loomai.hub.dbMountPath" -}}
 {{- (.Values.hub.db).mountPath | default "/srv/loomai/data" }}
 {{- end }}
+
+{{/*
+Home archive settings with defaults applied. Read through this helper rather
+than .Values.homeArchive directly so `helm upgrade --reuse-values` (which does
+not see newly added keys) still renders with the feature off.
+*/}}
+{{- define "loomai.homeArchive" -}}
+{{- $d := dict
+    "enabled" false
+    "bucket" ""
+    "idleDays" 365
+    "apiToken" ""
+    "image" (dict "name" "kthare10/loomai-home-archiver" "tag" "0.1.2" "pullPolicy" "IfNotPresent")
+    "serviceAccount" (dict "name" "home-archiver")
+    "keySecret" "home-archiver-gcp-key"
+    "cronJob" (dict "enabled" false "schedule" "0 6 * * 1" "dryRun" true "limit" 0)
+    "notify" (dict "hubUrl" "" "smtpSecret" "home-archiver-smtp" "warnDays" 30 "maxWarnings" 200)
+-}}
+{{- toYaml (mergeOverwrite $d (deepCopy (.Values.homeArchive | default dict))) }}
+{{- end }}
+
+{{/*
+Archiver API token: explicit value, else the one already in the hub secret,
+else a new random one.
+*/}}
+{{- define "loomai.archiverToken" -}}
+{{- $ha := include "loomai.homeArchive" . | fromYaml }}
+{{- if $ha.apiToken }}
+{{- $ha.apiToken }}
+{{- else }}
+{{- $existingSecret := lookup "v1" "Secret" .Release.Namespace (printf "%s-secret" (include "loomai.hub.fullname" .)) }}
+{{- if and $existingSecret $existingSecret.data (index $existingSecret.data "ARCHIVER_API_TOKEN") }}
+{{- index $existingSecret.data "ARCHIVER_API_TOKEN" | b64dec }}
+{{- else }}
+{{- randAlphaNum 64 | lower }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -5,6 +5,9 @@ pydantic>=2.0
 python-multipart>=0.0.9
 websockets>=12.0
 paramiko>=3.4
+# At-rest encryption of settings.json secrets (app/secretbox.py). Already
+# installed transitively via paramiko; listed because we import it directly.
+cryptography>=42
 requests>=2.31
 httpx>=0.27
 openai>=1.0
@@ -40,3 +43,8 @@ bcrypt>=4.0.0
 # grpcio is the runtime dep; grpcio-tools is only needed to regenerate the
 # stubs via scripts/gen_sphere_grpc.sh.
 grpcio>=1.60.0
+# OpenTelemetry (spec 10): no-op unless OTEL_EXPORTER_OTLP_ENDPOINT is set.
+opentelemetry-sdk>=1.27
+opentelemetry-exporter-otlp-proto-http>=1.27
+opentelemetry-instrumentation-fastapi>=0.48b0
+opentelemetry-instrumentation-httpx>=0.48b0

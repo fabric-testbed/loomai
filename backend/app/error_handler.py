@@ -64,6 +64,20 @@ def _sanitize_structured_500_detail(value):
     return value
 
 
+def _token_failure_message(exc: Exception) -> str | None:
+    try:
+        from app.settings_manager import get_project_id
+        from app.token_errors import explain_token_failure
+        try:
+            project_id = get_project_id()
+        except Exception:
+            project_id = ""
+        return explain_token_failure(exc, project_id)
+    except Exception:
+        # Explaining an error must never raise a second one.
+        return None
+
+
 def install_error_handlers(app: FastAPI) -> None:
     """Register exception handlers that sanitise 500 details and catch unhandled errors."""
 
@@ -82,8 +96,25 @@ def install_error_handlers(app: FastAPI) -> None:
         # Non-500 HTTPExceptions pass through unchanged
         return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
 
+    from app.project_slices import SliceReadOnlyError
+
+    @app.exception_handler(SliceReadOnlyError)
+    async def _slice_read_only_handler(request: Request, exc: SliceReadOnlyError) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": {
+            "code": "SLICE_READ_ONLY", "message": str(exc), "slice_id": exc.slice_id,
+        }})
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        # A FABRIC token failure is the user's to fix (pick another project,
+        # sign in again) — say so instead of "internal error". 403 rather than
+        # 401: the frontend treats 401 as "LoomAI session expired".
+        message = _token_failure_message(exc)
+        if message:
+            logger.warning(
+                "FABRIC token failure for %s %s: %s", request.method, request.url.path, message,
+            )
+            return JSONResponse(status_code=403, content={"detail": message})
         logger.exception("Unhandled exception for %s %s", request.method, request.url.path)
         return JSONResponse(
             status_code=500,

@@ -21,12 +21,12 @@ test.describe('Composite Slice Workflow', () => {
   });
 
   test('can navigate to composite view', async ({ page }) => {
-    // Look for the view selector and check composite is available
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    // Open the Facilities menu and check federated slices are available
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (await viewPill.isVisible()) {
       await viewPill.click();
       // Check if Composite Slices option exists
-      const compositeOption = page.locator('.title-pill-option', { hasText: /Composite/i });
+      const compositeOption = page.locator('.title-facility-item', { hasText: /Federated|Composite/i });
       if (await compositeOption.isVisible()) {
         await compositeOption.click();
         // Should see the composite bar
@@ -37,10 +37,10 @@ test.describe('Composite Slice Workflow', () => {
 
   test('composite bar has expected controls', async ({ page }) => {
     // Navigate to composite view
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (await viewPill.isVisible()) {
       await viewPill.click();
-      const compositeOption = page.locator('.title-pill-option', { hasText: /Composite/i });
+      const compositeOption = page.locator('.title-facility-item', { hasText: /Federated|Composite/i });
       if (await compositeOption.isVisible()) {
         await compositeOption.click();
         await page.waitForTimeout(1000);
@@ -63,10 +63,10 @@ test.describe('Composite Slice Workflow', () => {
 
   test('can create a composite slice', async ({ page }) => {
     // Navigate to composite view
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (!await viewPill.isVisible()) return;
     await viewPill.click();
-    const compositeOption = page.locator('.title-pill-option', { hasText: /Composite/i });
+    const compositeOption = page.locator('.title-facility-item', { hasText: /Federated|Composite/i });
     if (!await compositeOption.isVisible()) return;
     await compositeOption.click();
     await page.waitForTimeout(2000);
@@ -85,10 +85,10 @@ test.describe('Composite Slice Workflow', () => {
 
   test('composite editor panel shows three tabs', async ({ page }) => {
     // Navigate to composite view
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (!await viewPill.isVisible()) return;
     await viewPill.click();
-    const compositeOption = page.locator('.title-pill-option', { hasText: /Composite/i });
+    const compositeOption = page.locator('.title-facility-item', { hasText: /Federated|Composite/i });
     if (!await compositeOption.isVisible()) return;
     await compositeOption.click();
     await page.waitForTimeout(1000);
@@ -108,10 +108,10 @@ test.describe('Composite Slice Workflow', () => {
   });
 
   test('FABRIC tab has create and selector', async ({ page }) => {
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (!await viewPill.isVisible()) return;
     await viewPill.click();
-    const compositeOption = page.locator('.title-pill-option', { hasText: /Composite/i });
+    const compositeOption = page.locator('.title-facility-item', { hasText: /Federated|Composite/i });
     if (!await compositeOption.isVisible()) return;
     await compositeOption.click();
     await page.waitForTimeout(1000);
@@ -139,10 +139,10 @@ test.describe('Chameleon View Basics', () => {
   });
 
   test('can navigate to Chameleon view', async ({ page }) => {
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
+    const viewPill = page.getByTestId('titlebar-tab-facilities');
     if (!await viewPill.isVisible()) return;
     await viewPill.click();
-    const chameleonOption = page.locator('.title-pill-option', { hasText: /Chameleon/i });
+    const chameleonOption = page.locator('.title-facility-item', { hasText: /Chameleon/i });
     if (await chameleonOption.isVisible()) {
       await chameleonOption.click();
       // Should see the Chameleon bar
@@ -160,10 +160,7 @@ test.describe('FABRIC View Basics', () => {
   });
 
   test('can navigate to FABRIC view', async ({ page }) => {
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
-    if (!await viewPill.isVisible()) return;
-    await viewPill.click();
-    const fabricOption = page.locator('.title-pill-option', { hasText: /FABRIC/i });
+    const fabricOption = page.getByTestId('titlebar-tab-infrastructure');
     if (await fabricOption.isVisible()) {
       await fabricOption.click();
       await expect(page.locator('.fabric-bar')).toBeVisible({ timeout: 5000 });
@@ -171,10 +168,7 @@ test.describe('FABRIC View Basics', () => {
   });
 
   test('can create a FABRIC draft slice', async ({ page }) => {
-    const viewPill = page.locator('[data-help-id="titlebar.view"]');
-    if (!await viewPill.isVisible()) return;
-    await viewPill.click();
-    const fabricOption = page.locator('.title-pill-option', { hasText: /FABRIC/i });
+    const fabricOption = page.getByTestId('titlebar-tab-infrastructure');
     if (!await fabricOption.isVisible()) return;
     await fabricOption.click();
     await page.waitForTimeout(2000);

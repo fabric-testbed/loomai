@@ -966,10 +966,41 @@ async function handleApiRequest(request: Request, scenario: MockApiScenario): Pr
   }
   if (url.pathname === '/api/ai/models/test') return ok({ healthy: true, latency_ms: 12, error: '', model: 'fabric/mock-model', source: 'fabric' });
   if (url.pathname === '/api/ai/tools/status') return ok({});
+  if (url.pathname === '/api/ai/tools/harnesses') return ok({ status: 'ok', workspace: '/home/fabric/work', home: '/home/fabric', harnesses: [] });
   if (url.pathname === '/api/ai/agents') return ok([]);
   if (url.pathname === '/api/ai/skills') return ok([]);
   if (url.pathname === '/api/ai/rag/status') return ok({ enabled: false, ready: false });
   if (url.pathname === '/api/people/search') return ok({ results: [] });
+  if (url.pathname.startsWith('/api/ai/models/') && url.pathname.endsWith('/capabilities')) {
+    const model = parts[2] || '';
+    return ok({
+      model, id: model, provider: url.searchParams.get('source') || 'fabric', found: true, healthy: true,
+      model_type: 'chat', endpoint_style: 'chat', context_length: 128000, tier: 'large',
+      supports_tools: true, warnings: [],
+    });
+  }
+  if (root === 'metrics' && parts[1] === 'site') {
+    return ok({ site: parts[2] || '', node_load1: [], node_load5: [], node_load15: [], dataplaneInBits: [], dataplaneOutBits: [] });
+  }
+  if (root === 'metrics' && parts[1] === 'link') {
+    return ok({ site_a: parts[2] || '', site_b: parts[3] || '', a_to_b_in: [], a_to_b_out: [], b_to_a_in: [], b_to_a_out: [] });
+  }
+  if (url.pathname === '/api/ai/chat/capture-status') return ok({ configured: false, capture_conversations: false });
+  if (url.pathname === '/api/feedback/episodes/pending') return ok({ prompt: null, prompts_enabled: false });
+  if (url.pathname.startsWith('/api/feedback/episodes')) return ok({ episode_id: 'mock-episode', slice_id: '', ai_turns: 0 });
+  if (url.pathname === '/api/sphere/status') {
+    return ok({ enabled: false, configured: false, grpc_endpoint: '', default_project: '' });
+  }
+  if (url.pathname === '/api/settings/onboarding') {
+    const onboarding = {
+      show_tour_on_login: false,
+      capture_conversations: false,
+      capture_conversations_answered: true,
+      ...((scenario as any).onboarding || {}),
+    };
+    if (method === 'PUT') Object.assign(onboarding, await requestJson(request));
+    return ok(onboarding);
+  }
   if (url.pathname === '/api/settings') return method === 'GET' ? ok(scenario.settings) : ok(await requestJson(request));
   if (url.pathname === '/api/settings/test-all') {
     return ok({

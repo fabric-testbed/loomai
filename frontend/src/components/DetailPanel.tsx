@@ -1,10 +1,13 @@
 'use client';
 import InAppSelect from './InAppSelect';
 import React, { useState, useEffect } from 'react';
-import type { SliceData, SliceNode, SliceNetwork, SliceErrorMessage, SiteDetail, SiteMetrics, LinkMetrics } from '../types/fabric';
+import type { SliceData, SliceNode, SliceNetwork, SiteDetail, SiteMetrics, LinkMetrics } from '../types/fabric';
 import { getSiteDetail } from '../api/client';
+import FailureExplanationCard from './FailureExplanationCard';
+import { pickRootError } from '../utils/assistantHandoff';
 import '../styles/editor.css';
 
+import { isExtNetworkType } from '../utils/extNetwork';
 interface DragHandleProps {
   draggable: boolean;
   onDragStart: (e: React.DragEvent) => void;
@@ -77,7 +80,7 @@ export default React.memo(function DetailPanel({
         {onCollapse && <button className="collapse-btn" onClick={(e) => { e.stopPropagation(); onCollapse(); }} title="Close panel">{'\u2715'}</button>}
       </div>
       <div className="detail-body">
-        {elementType === 'node' && sliceData && <NodeDetail node={findNode(sliceData, selectedElement.name)} data={selectedElement} />}
+        {elementType === 'node' && sliceData && <NodeDetail node={findNode(sliceData, selectedElement.name)} data={selectedElement} sliceData={sliceData} />}
         {elementType === 'network' && sliceData && <NetworkDetail network={findNetwork(sliceData, selectedElement.name)} data={selectedElement} />}
         {elementType === 'interface' && <InterfaceDetail data={selectedElement} />}
         {elementType === 'port-mirror' && <PortMirrorDetail data={selectedElement} />}
@@ -149,7 +152,7 @@ function PropTable({ rows }: { rows: [string, string | number | undefined][] }) 
   );
 }
 
-function NodeDetail({ node, data }: { node: SliceNode | null; data: Record<string, string> }) {
+function NodeDetail({ node, data, sliceData }: { node: SliceNode | null; data: Record<string, string>; sliceData: SliceData }) {
   const errorMessage = node?.error_message || '';
   return (
     <>
@@ -166,7 +169,16 @@ function NodeDetail({ node, data }: { node: SliceNode | null; data: Record<strin
         ['Username', data.username || '—'],
       ]} />
 
-      {errorMessage && <NodeErrorBadge message={errorMessage} />}
+      {errorMessage && (
+        <FailureExplanationCard
+          raw={errorMessage}
+          explanation={node?.error_explanation}
+          source="slice"
+          slice={{ id: sliceData.id, name: sliceData.name, state: sliceData.state }}
+          sliver={node?.name}
+          data-testid="node-error-card"
+        />
+      )}
 
       {node?.components && node.components.length > 0 && (
         <>
@@ -219,6 +231,9 @@ function NetworkDetail({ network, data }: { network: SliceNetwork | null; data: 
         ['Layer', data.layer],
         ['Subnet', data.subnet || '—'],
         ['Gateway', data.gateway || '—'],
+        ...(isExtNetworkType(data.type)
+          ? [['Public IPs', (network?.public_ips?.length ? network.public_ips.join(', ') : data.public_ips) || 'none requested'] as [string, string]]
+          : []),
       ]} />
 
       {network?.interfaces && network.interfaces.length > 0 && (
@@ -271,102 +286,6 @@ function PortMirrorDetail({ data }: { data: Record<string, string> }) {
 
 const TERMINAL_STATES = new Set(['Dead', 'Closing', 'StableError']);
 
-interface ErrorDiagnosis {
-  category: string;
-  summary: string;
-  remedy: string;
-}
-
-function diagnoseError(message: string): ErrorDiagnosis {
-  const msg = message.toLowerCase();
-  if (msg.includes('could not find image') || msg.includes('image not found')) {
-    const match = message.match(/image\s+([\w_]+)/i);
-    const imageName = match?.[1] || 'the requested image';
-    return {
-      category: 'Image Not Found',
-      summary: `The image "${imageName}" is not available on the target site.`,
-      remedy: 'Change the node image to one available on the target site (e.g. default_ubuntu_22, default_centos_9), or try a different site.',
-    };
-  }
-  if (msg.includes('insufficient resources') || msg.includes('no hosts available')) {
-    return {
-      category: 'Insufficient Resources',
-      summary: 'The target site does not have enough resources to provision this node.',
-      remedy: 'Try a different site with more available resources, reduce the node size (cores/RAM/disk), or remove specialized components (GPUs, SmartNICs) that may have limited availability.',
-    };
-  }
-  if (msg.includes('closing reservation due to failure in slice')) {
-    return {
-      category: 'Cascade Failure',
-      summary: 'This resource was closed because another resource in the slice failed.',
-      remedy: 'Fix the root-cause failure on the other node/network first, then resubmit.',
-    };
-  }
-  if (msg.includes('predecessor reservation') && msg.includes('terminal state')) {
-    return {
-      category: 'Dependency Failure',
-      summary: 'A network or dependent resource failed because its parent node failed first.',
-      remedy: 'Fix the root-cause failure on the parent node, then resubmit.',
-    };
-  }
-  if (msg.includes('expired') || msg.includes('lease')) {
-    return {
-      category: 'Lease Expired',
-      summary: 'The slice lease expired and the resources were reclaimed.',
-      remedy: 'Create a new slice. Use a longer lease period or renew the lease before it expires.',
-    };
-  }
-  return {
-    category: 'Error',
-    summary: message.length > 200 ? message.slice(0, 200) + '...' : message,
-    remedy: 'Review the error message for details. You may need to adjust the slice configuration and resubmit.',
-  };
-}
-
-function SliceErrorPanel({ errors }: { errors: SliceErrorMessage[] }) {
-  if (!errors || errors.length === 0) return null;
-
-  // Deduplicate and diagnose
-  const seen = new Set<string>();
-  const diagnosed: Array<{ sliver: string; diagnosis: ErrorDiagnosis; raw: string }> = [];
-  for (const err of errors) {
-    const key = err.message;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    diagnosed.push({ sliver: err.sliver, diagnosis: diagnoseError(err.message), raw: err.message });
-  }
-
-  return (
-    <div className="slice-error-panel">
-      <div className="slice-error-header">Slice Failed</div>
-      {diagnosed.map((d, i) => (
-        <div key={i} className="slice-error-entry">
-          <div className="slice-error-category">
-            {d.diagnosis.category}
-            {d.sliver && <span className="slice-error-sliver"> — {d.sliver}</span>}
-          </div>
-          <div className="slice-error-summary">{d.diagnosis.summary}</div>
-          <div className="slice-error-remedy">
-            <strong>Suggested fix:</strong> {d.diagnosis.remedy}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function NodeErrorBadge({ message }: { message: string }) {
-  if (!message) return null;
-  const diagnosis = diagnoseError(message);
-  return (
-    <div className="node-error-badge">
-      <div className="node-error-category">{diagnosis.category}</div>
-      <div className="node-error-summary">{diagnosis.summary}</div>
-      <div className="node-error-remedy"><strong>Fix:</strong> {diagnosis.remedy}</div>
-    </div>
-  );
-}
-
 function SliceDetailView({ data, sliceData }: { data: Record<string, string>; sliceData: SliceData }) {
   const isTerminal = TERMINAL_STATES.has(sliceData.state);
   const hasErrors = sliceData.error_messages && sliceData.error_messages.length > 0;
@@ -388,11 +307,25 @@ function SliceDetailView({ data, sliceData }: { data: Record<string, string>; sl
         </div>
       )}
 
-      {isTerminal && hasErrors && (
-        <div className="slice-terminal-notice" style={{ borderLeftColor: '#e25241', color: '#e25241' }}>
-          This slice has failed — see <strong>Slice Errors</strong> tab in the console for details.
-        </div>
-      )}
+      {hasErrors && (() => {
+        const root = pickRootError(sliceData.error_messages);
+        if (!root) return null;
+        return (
+          <>
+            <div className="slice-terminal-notice" style={{ borderLeftColor: '#e25241', color: '#e25241' }}>
+              This slice has failed — the <strong>Slice Errors</strong> tab in the console lists every error.
+            </div>
+            <FailureExplanationCard
+              raw={root.message}
+              explanation={root.explanation}
+              source="slice"
+              slice={{ id: sliceData.id, name: sliceData.name, state: sliceData.state }}
+              sliver={root.sliver}
+              data-testid="slice-root-error-card"
+            />
+          </>
+        );
+      })()}
     </>
   );
 }

@@ -4,7 +4,9 @@ import '../styles/side-console.css';
 import type { ValidationIssue, SliceErrorMessage } from '../types/fabric';
 import type { TerminalTab, BootConfigError, RecipeConsoleLine, BootConsoleLine } from './BottomPanel';
 import { RecipeConsoleView, SingleSliceBootLogView, SliceErrorsView, ValidationView } from './BottomPanel';
+import type { FailureSliceRef } from './FailureExplanationCard';
 
+import { requestTerminalFocus } from '../utils/terminalStore';
 const LogView = React.lazy(() => import('./LogView'));
 const TerminalHost = React.lazy(() => import('./TerminalHost'));
 import {
@@ -29,6 +31,7 @@ interface SideConsolePanelProps {
   errors: string[];
   onClearErrors: () => void;
   sliceErrors: SliceErrorMessage[];
+  failedSlice?: FailureSliceRef | null;
   bootConfigErrors: BootConfigError[];
   onClearBootConfigErrors?: () => void;
   recipeConsole: RecipeConsoleLine[];
@@ -52,7 +55,7 @@ const PANEL_ID = 'side';
 
 export default React.memo(function SideConsolePanel({
   tabIds, terminals, onCloseTerminal: _onCloseTerminal, validationIssues, validationValid,
-  sliceState, dirty, errors, onClearErrors, sliceErrors, bootConfigErrors,
+  sliceState, dirty, errors, onClearErrors, sliceErrors, failedSlice, bootConfigErrors,
   onClearBootConfigErrors, recipeConsole, recipeRunning, onClearRecipeConsole,
   sliceBootLogs, sliceBootRunning, onClearSliceBootLog, onCloseBootLog, containerTermActive,
   onReceiveExternalTab, onTabMovedOut, onCollapse, dragHandleProps, panelIcon,
@@ -99,6 +102,8 @@ export default React.memo(function SideConsolePanel({
 
   // --- activateTab ---
   const activateTab = useCallback((tabId: string) => {
+    // Typing should work right after the tab is shown (no-op for non-terminal tabs).
+    requestTerminalFocus(tabId);
     setLayout(prev => {
       const leaf = findLeafByTab(prev, tabId);
       if (!leaf || leaf.activeTabId === tabId) return prev;
@@ -289,7 +294,7 @@ export default React.memo(function SideConsolePanel({
       case 'slice-errors':
         return (
           <div style={{ display: isActive ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
-            <SliceErrorsView errors={sliceErrors} bootConfigErrors={bootConfigErrors} onClearBootConfigErrors={onClearBootConfigErrors} />
+            <SliceErrorsView errors={sliceErrors} slice={failedSlice} bootConfigErrors={bootConfigErrors} onClearBootConfigErrors={onClearBootConfigErrors} />
           </div>
         );
       case 'errors':

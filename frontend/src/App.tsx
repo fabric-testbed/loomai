@@ -26,6 +26,7 @@ const AICompanionView = dynamic(() => import('./components/AICompanionView'), { 
 import AIChatPanel from './components/AIChatPanel';
 import AutoRefreshSelect from './components/AutoRefreshSelect';
 import { assetUrl } from './utils/assetUrl';
+import { actionTargetSliceId, ownSlicesOf, readOnlyActionError, tableActionTargetId } from './utils/projectSlices';
 import LoginPage from './components/LoginPage';
 const LandingView = dynamic(() => import('./components/LandingView'), { ssr: false });
 const ArtifactEditorView = dynamic(() => import('./components/ArtifactEditorView'), { ssr: false });
@@ -45,11 +46,18 @@ import HelpContextMenu from './components/HelpContextMenu';
 import GuidedTour from './components/GuidedTour';
 import { confirmDialog, promptDialog } from './components/AppDialogProvider';
 import { tours } from './data/tourSteps';
+import ConsentPrompt from './components/ConsentPrompt';
+import { useOnboarding, ONBOARDING_TOUR_ID, TOUR_SESSION_KEY } from './hooks/useOnboarding';
 import * as api from './api/client';
-import type { SliceSummary, SliceData, ComponentModel, ValidationIssue, ProjectInfo, VMTemplateSummary, BootConfig, RecipeSummary, ExperimentVariable, LoomAISettings } from './types/fabric';
+import type { SliceSummary, SliceData, SliceTopologyLayout, ComponentModel, ValidationIssue, ProjectInfo, VMTemplateSummary, BootConfig, RecipeSummary, ExperimentVariable, LoomAISettings } from './types/fabric';
 import type { ChameleonSite, ChameleonInstance, ChameleonDraft, ChameleonSlice } from './types/chameleon';
 import { useInfrastructure } from './hooks/useInfrastructure';
 import { Modal } from './components/Modal';
+import PublicIpModal from './components/PublicIpModal';
+import SessionStatusBanner from './components/SessionStatusBanner';
+import SshKeyModal from './components/SshKeyModal';
+import FeedbackEpisodePrompt from './components/FeedbackEpisodePrompt';
+import { ASSISTANT_DRAFT_EVENT } from './utils/assistantHandoff';
 
 const AUTH_BASE = (typeof window !== 'undefined' && window.__LOOMAI_BASE_PATH)
   ? `${window.__LOOMAI_BASE_PATH}/api`
@@ -105,6 +113,9 @@ function fabricStatusColor(status: string): string {
 function sliceMatchesId(data: SliceData | null | undefined, idOrName: string): boolean {
   return !!data && !!idOrName && (data.id === idOrName || data.name === idOrName);
 }
+
+// Shown in the build log when a slice is ready: saving it is not obvious otherwise.
+const NEXT_STEPS_HINT = 'Next: \u201cSave as Weave\u201d in the bar above keeps this slice as a reusable artifact, with a notebook that re-creates it. JupyterLab is in the title bar.';
 
 function sliceDataEquals(a: SliceData | null, b: SliceData | null): boolean {
   if (a === b) return true;
@@ -366,9 +377,16 @@ export default function App() {
   type InfraSubView = 'topology' | 'table' | 'storage' | 'map' | 'apps' | 'resources' | 'calendar';
   type ChameleonSubView = 'topology' | 'slices' | 'storage' | 'map' | 'calendar' | 'openstack';
   type SphereSubView = 'realizations' | 'topology' | 'storage' | 'inventory' | 'map' | 'notebook';
-  // View state is restored across browser reloads.
+  // A new sign-in (new browser session) starts on Home; a reload within the
+  // same session restores the last view.
   const [currentView, setCurrentView] = useState<TopView>(() => {
     const valid: TopView[] = ['landing', 'slices', 'artifacts', 'infrastructure', 'jupyter', 'ai', 'chameleon', 'sphere'];
+    let resumed = false;
+    try {
+      resumed = sessionStorage.getItem('loomai-view-session') === '1';
+      sessionStorage.setItem('loomai-view-session', '1');
+    } catch { /* storage unavailable: start on Home */ }
+    if (!resumed) return 'landing';
     const s = localStorage.getItem('fabric-current-view') as TopView | null;
     return s && valid.includes(s) ? s : 'landing';
   });
@@ -476,6 +494,44 @@ export default function App() {
   const [chameleonInstances, setChameleonInstances] = useState<ChameleonInstance[]>([]);
   const [userUuid, setUserUuid] = useState<string>('');
   const [layout, setLayout] = useState('dagre');
+  // Saved topology layout: a slice the user arranged opens in "saved" mode
+  // unless they picked an algorithm for it in this visit.
+  const layoutPickedByUserRef = useRef(false);
+  const layoutSliceKeyRef = useRef('');
+  const handleTopologyLayoutChange = useCallback((nextLayout: string) => {
+    layoutPickedByUserRef.current = nextLayout !== 'saved';
+    setLayout(nextLayout);
+  }, []);
+  // Called by the graph a moment after the user drags a node.
+  const handleSaveTopologyLayout = useCallback(async (topologyLayout: SliceTopologyLayout) => {
+    const target = selectedSliceId || sliceData?.id || '';
+    if (!target || sliceData?.read_only) return;
+    try {
+      const result = await api.saveSliceLayout(target, topologyLayout);
+      // The save can land after the user moved to another slice.
+      if (layoutSliceKeyRef.current !== target) return;
+      setSliceData(prev => (prev && (prev.id === target || !prev.id) ? { ...prev, layout: result.layout } : prev));
+      layoutPickedByUserRef.current = false;
+      setLayout('saved');
+    } catch {
+      // Display-only state: the arrangement stays on screen for this visit,
+      // and the next drag retries the save.
+    }
+  }, [selectedSliceId, sliceData?.id, sliceData?.read_only]);
+  const layoutSliceKey = selectedSliceId || sliceData?.id || '';
+  const sliceHasSavedLayout = Boolean(sliceData?.layout?.positions && Object.keys(sliceData.layout.positions).length > 0);
+  useEffect(() => {
+    if (layoutSliceKey !== layoutSliceKeyRef.current) {
+      // Another slice: forget the algorithm picked for the previous one.
+      layoutSliceKeyRef.current = layoutSliceKey;
+      layoutPickedByUserRef.current = false;
+    }
+    if (sliceHasSavedLayout && !layoutPickedByUserRef.current) {
+      setLayout('saved');
+    } else if (!sliceHasSavedLayout) {
+      setLayout(prev => (prev === 'saved' ? 'dagre' : prev));
+    }
+  }, [layoutSliceKey, sliceHasSavedLayout]);
   const [selectedElement, setSelectedElement] = useState<Record<string, string> | null>(null);
   const [selectedResourceKey, setSelectedResourceKey] = useState<string>('');
   // Clear the Details panel whenever the active slice changes, so details from
@@ -499,6 +555,15 @@ export default function App() {
     if (sliceData?.name && sliceData?.id === selectedSliceId) return sliceData.name;
     return '';
   }, [slices, selectedSliceId, sliceData]);
+  const ownSlices = useMemo(() => ownSlicesOf(slices), [slices]);
+  // Identifier for SSH-based features (terminals, files, tunnels). A project
+  // member's slice is addressed by UUID: the backend reaches it only that way,
+  // and its name may equal one of the user's own slices.
+  const selectedSliceSshTarget = useMemo(() => {
+    const entry = slices.find(s => s.id === selectedSliceId);
+    const readOnly = entry?.read_only || (sliceData?.id === selectedSliceId && sliceData?.read_only);
+    return readOnly ? selectedSliceId : selectedSliceName;
+  }, [slices, selectedSliceId, sliceData, selectedSliceName]);
   // --- Draggable panel layout ---
   type PanelId = 'editor' | 'template' | 'chat' | 'console' | 'details';
   type PanelLayoutEntry = { side: 'left' | 'right'; collapsed: boolean; width: number; order: number };
@@ -568,6 +633,23 @@ export default function App() {
 
   const toggleCollapse = useCallback((id: PanelId) => {
     setPanelLayout(prev => ({ ...prev, [id]: { ...prev[id], collapsed: !prev[id].collapsed } }));
+  }, []);
+
+  // A prefilled draft for the assistant ("Explain this failure"): bring the
+  // sidebar LoomAI panel into view; the panel itself picks the draft up.
+  // (currentViewRef is declared further down; the handler only reads it later.)
+  useEffect(() => {
+    const openChat = () => {
+      setSettingsOpen(false);
+      setHelpOpen(false);
+      const v = currentViewRef.current;
+      const hasSidePanels = v === 'slices' || v === 'artifacts' || v === 'infrastructure' || v === 'chameleon' || v === 'sphere';
+      // FABRIC is the default workspace; Federated is opt-in and may be disabled.
+      if (!hasSidePanels) setCurrentView('infrastructure');
+      setPanelLayout(prev => (prev.chat.collapsed ? { ...prev, chat: { ...prev.chat, collapsed: false } } : prev));
+    };
+    window.addEventListener(ASSISTANT_DRAFT_EVENT, openChat);
+    return () => window.removeEventListener(ASSISTANT_DRAFT_EVENT, openChat);
   }, []);
 
   const movePanel = useCallback((id: PanelId, side: 'left' | 'right') => {
@@ -860,13 +942,22 @@ export default function App() {
   }, []);
 
   // Recipe execution handler (streams SSE to bottom panel console)
-  const handleExecuteRecipe = useCallback(async (recipeDirName: string, nodeName: string) => {
-    if (!selectedSliceId) return;
+  // ``targetSliceId`` is the clicked node's own slice when the caller knows it
+  // (federated graph members); otherwise the selected FABRIC slice.
+  const handleExecuteRecipe = useCallback(async (recipeDirName: string, nodeName: string, targetSliceId?: string) => {
+    const sliceId = targetSliceId || selectedSliceId;
+    if (!sliceId) return;
+    // Recipes change software on the VM: never on a project member's slice.
+    const blocked = readOnlyActionError(slicesRef.current, sliceId, 'apply-recipe');
+    if (blocked) {
+      addError(blocked);
+      return;
+    }
     setRecipeRunning(true);
     setExecutingRecipeName(recipeDirName);
     setRecipeConsole([{ type: 'step', message: `Starting recipe "${recipeDirName}" on ${nodeName}...` }]);
     try {
-      await api.executeRecipeStream(recipeDirName, selectedSliceId, nodeName, (evt) => {
+      await api.executeRecipeStream(recipeDirName, sliceId, nodeName, (evt) => {
         if (evt.event === 'done') {
           setRecipeConsole(prev => [...prev, {
             type: evt.status === 'ok' ? 'step' : 'error',
@@ -883,7 +974,7 @@ export default function App() {
       setRecipeRunning(false);
       setExecutingRecipeName(null);
     }
-  }, [selectedSliceId]);
+  }, [selectedSliceId, addError]);
 
   // Boot config streaming handler — per-slice, supports concurrent runs across multiple slices
   // When calledFromBuildLog=true, doesn't reset logs or touch sliceBootRunning (caller manages lifecycle)
@@ -1109,6 +1200,15 @@ export default function App() {
   const loginTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loginStartExpRef = useRef<number | undefined>(undefined);
 
+  // The token can be refreshed without the page knowing (another tab, the
+  // backend, a hosted hub). The session banner asks for the current expiry
+  // before it warns, so it never counts down to a stale one.
+  const recheckTokenExpiry = useCallback(async (): Promise<number | undefined> => {
+    const cfg = await api.getConfig();
+    setConfigStatus(cfg);
+    return cfg.has_token ? cfg.token_info?.exp : undefined;
+  }, []);
+
   const handleLoginSuccess = useCallback(async (cfg: import('./types/fabric').ConfigStatus) => {
     setConfigStatus(cfg);
     // Run post-login setup
@@ -1274,9 +1374,18 @@ export default function App() {
     // In K8s mode, redirect to hub logout which stops the pod and clears the session
     const basePath = (typeof window !== 'undefined' && window.__LOOMAI_BASE_PATH) || '';
     if (basePath) {
+      // The page reloads after the hub sign-in, so the next sign-in counts as
+      // a new session even in this tab: start on Home, offer the tour again.
+      try {
+        sessionStorage.removeItem('loomai-view-session');
+        sessionStorage.removeItem(TOUR_SESSION_KEY);
+      } catch { /* storage unavailable */ }
       window.location.href = '/hub/logout';
       return;
     }
+    // Standalone sign-out keeps this page running: go Home now and keep the
+    // session flags so a later reload still restores the view.
+    setCurrentView('landing');
     // Clean up any active login polling/timeouts first
     if (loginPollRef.current) { clearInterval(loginPollRef.current); loginPollRef.current = null; }
     if (loginTimeoutRef.current) { clearTimeout(loginTimeoutRef.current); loginTimeoutRef.current = null; }
@@ -1373,22 +1482,46 @@ export default function App() {
 
   const activeTourSteps = activeTourId ? (tours[activeTourId]?.steps ?? []) : [];
 
-  const dismissTour = useCallback(() => {
-    setActiveTourId(null);
-    setTourStep(0);
-  }, []);
-
-  const closeTour = useCallback(() => {
-    setActiveTourId(null);
-    setTourStep(0);
-  }, []);
-
   const startTour = useCallback((tourId: string) => {
     setTourStep(0);
     setActiveTourId(tourId);
     setHelpOpen(false);
     setSettingsOpen(false);
   }, []);
+
+  // Onboarding: Discover LoomAI starts once per browser session while
+  // ui.show_tour_on_login is on, then asks the "Help Improve LoomAI" question.
+  const onboarding = useOnboarding(startTour, authChecked && !needsLogin);
+  const { onTourEnded: onboardingTourEnded, refresh: refreshOnboarding, dismissConsentModal } = onboarding;
+  const [settingsInitialSection, setSettingsInitialSection] = useState<'llms' | 'appearance' | 'chameleon' | 'projects' | undefined>(undefined);
+  const openConsentSettings = useCallback(() => {
+    dismissConsentModal();
+    setSettingsInitialSection('llms');
+    setSettingsOpen(true);
+  }, [dismissConsentModal]);
+  // Title bar "Add a facility in Settings": the Chameleon section also holds
+  // the SPHERE and federated-slices toggles.
+  const openFacilitySettings = useCallback(() => {
+    setHelpOpen(false);
+    setSettingsInitialSection('chameleon');
+    setSettingsOpen(true);
+  }, []);
+  // Configure can change the opt-in or the tour toggle; re-read once it closes.
+  const settingsWasOpenRef = useRef(false);
+  useEffect(() => {
+    if (settingsWasOpenRef.current && !settingsOpen) {
+      refreshOnboarding();
+      setSettingsInitialSection(undefined);
+    }
+    settingsWasOpenRef.current = settingsOpen;
+  }, [settingsOpen, refreshOnboarding]);
+
+  const endTour = useCallback(() => {
+    onboardingTourEnded(activeTourId);
+    setActiveTourId(null);
+    setTourStep(0);
+  }, [activeTourId, onboardingTourEnded]);
+  const startOnboardingTour = useCallback(() => startTour(ONBOARDING_TOUR_ID), [startTour]);
 
   // Poll config status during tour steps that check config-based completions
   const CONFIG_CHECKS = new Set(['has_token', 'has_bastion_key', 'has_slice_key', 'configured']);
@@ -1697,6 +1830,7 @@ export default function App() {
 
               await handleRunBootConfigStream(sliceName, true);
               appendBuildLog(sliceName, { type: 'build', message: '\u2713 Build complete' });
+              appendBuildLog(sliceName, { type: 'build', message: NEXT_STEPS_HINT });
               setSliceBootRunning(prev => ({ ...prev, [sliceName]: false }));
             })();
           }
@@ -2177,22 +2311,31 @@ export default function App() {
   useEffect(() => {
     if (!sliceData?.name || !sliceData.state) return;
     const name = sliceData.name;
+    const id = sliceData.id;
     const state = sliceData.state;
     const hasErrors = (sliceData.error_messages?.length ?? 0) > 0;
     setSlices(prev => {
-      const idx = prev.findIndex(s => s.name === name);
+      // Match by id first: a project member's slice can share a name with
+      // one of the user's own (fabric.show_project_slices).
+      let idx = id ? prev.findIndex(s => s.id === id) : -1;
+      if (idx === -1) idx = prev.findIndex(s => s.name === name && !s.read_only);
       if (idx === -1) return prev;
       if (prev[idx].state === state && prev[idx].has_errors === hasErrors) return prev;
       const updated = [...prev];
       updated[idx] = { ...updated[idx], state, has_errors: hasErrors };
       return updated;
     });
-  }, [sliceData?.name, sliceData?.state, sliceData?.error_messages]);
+  }, [sliceData?.id, sliceData?.name, sliceData?.state, sliceData?.error_messages]);
 
   // Helper: update slice data and re-validate
   const updateSliceAndValidate = useCallback((data: SliceData) => {
     setSliceDataIfChanged(data);
-    if (data.name) {
+    if (data.read_only) {
+      // Another member's slice: nothing to validate, and validating by name
+      // could pick up the user's own same-named slice.
+      setValidationIssues([]);
+      setValidationValid(true);
+    } else if (data.name) {
       runValidation(data.name);
     }
   }, [runValidation, setSliceDataIfChanged]);
@@ -2440,6 +2583,7 @@ export default function App() {
         setStatusMessage('Running post-boot configuration (waiting for SSH)...');
         await handleRunBootConfigStream(name, true);
         appendBuildLog(name, { type: 'build', message: '\u2713 Build complete' });
+        appendBuildLog(name, { type: 'build', message: NEXT_STEPS_HINT });
         setSliceBootRunning(prev => ({ ...prev, [name]: false }));
       } else if (POLL_STATES.has(refreshedData.state || '')) {
         // Slice is still provisioning — force-start polling even if user chose "Never"
@@ -2485,7 +2629,7 @@ export default function App() {
         try {
           const data = await api.refreshSlice(currentName);
           setSliceDataIfChanged(data);
-          runValidation(currentName);
+          if (!data.read_only) runValidation(currentName);
         } catch (e: any) {
           addError(`Could not refresh selected FABRIC slice ${currentName}: ${e.message || String(e)}`);
         }
@@ -3620,8 +3764,14 @@ export default function App() {
         // Per-element slice wins (federated graph nodes carry their own
         // member slice_name); falls back to the explicit arg, then the
         // FABRIC view's selected slice as a last resort.
-        const elSlice = (el.slice_name as string | undefined) || sliceName || selectedSliceName;
+        let elSlice = (el.slice_name as string | undefined) || sliceName || selectedSliceSshTarget;
         if (!elSlice) continue;
+        // A project member's slice is reachable only by UUID; map its name
+        // when no slice of the user's own has that name.
+        if (!slices.some(s => !s.read_only && s.name === elSlice)) {
+          const shared = slices.find(s => s.read_only && s.name === elSlice);
+          if (shared) elSlice = shared.id;
+        }
         const id = `term-${counter}`;
         counter++;
         newTabs.push({
@@ -3637,7 +3787,7 @@ export default function App() {
       setTerminalIdCounter(counter);
       setTerminalTabs((prev) => [...prev, ...newTabs]);
     }
-  }, [selectedSliceId, terminalIdCounter, selectedSliceName]);
+  }, [selectedSliceId, terminalIdCounter, selectedSliceSshTarget, slices]);
 
   // Open SSH terminal for a Chameleon instance (bottom panel tab)
   const handleOpenChameleonTerminal = useCallback((instance: { id: string; name: string; site: string }) => {
@@ -4370,6 +4520,9 @@ export default function App() {
   const [saveTemplateName, setSaveTemplateName] = useState('');
   const [saveTemplateDesc, setSaveTemplateDesc] = useState('');
   const [saveTemplateBusy, setSaveTemplateBusy] = useState(false);
+  // Result of saving a slice as a weave: where it went and what to do next.
+  const [savedWeave, setSavedWeave] = useState<{ name: string; dirName: string; notebook: string } | null>(null);
+  const [savedWeaveOpening, setSavedWeaveOpening] = useState(false);
 
   const handleSaveSliceTemplate = useCallback(() => {
     setSaveTemplateName(selectedSliceName || '');
@@ -4391,10 +4544,15 @@ export default function App() {
       const templateSliceId = saveTemplateModal.sliceId || selectedSliceId;
       const templateSliceData = saveTemplateModal.sliceData || sliceData;
       if (saveTemplateModal.type === 'slice') {
-        await api.saveTemplate({
+        const saved = await api.saveTemplate({
           name: saveTemplateName.trim(),
           description: saveTemplateDesc.trim(),
           slice_name: templateSliceId,
+        });
+        setSavedWeave({
+          name: saved.name || saveTemplateName.trim(),
+          dirName: saved.dir_name || saveTemplateName.trim(),
+          notebook: saved.notebook || '',
         });
       } else if (saveTemplateModal.type === 'vm' && saveTemplateModal.nodeName) {
         let bootConfig: BootConfig = { uploads: [], commands: [], network: [] };
@@ -4582,7 +4740,37 @@ export default function App() {
     }
   }, [experimentVarsPopup, experimentVarValues, updateSliceAndValidate]);
 
+  // Dialogs for operations on a provisioned slice (public IPs, SSH key access).
+  const [publicIpModal, setPublicIpModal] = useState<{ sliceId: string; networkName: string } | null>(null);
+  const [sshKeyModal, setSshKeyModal] = useState<{ sliceId: string; sliceName: string; nodeNames: string[] } | null>(null);
+
   const handleContextAction = useCallback((action: ContextMenuAction) => {
+    // Slice a public-IP / SSH-key action targets: the slice the menu names
+    // (slice row, federated member, table row), otherwise the selected slice.
+    const liveOpsSliceId = () => {
+      const el = action.elements?.[0] as Record<string, unknown> | undefined;
+      const key = action.sliceNames?.[0]
+        || (typeof el?.slice_id === 'string' && el.slice_id)
+        || (typeof el?.slice_name === 'string' && el.slice_name)
+        || '';
+      return key ? tableActionTargetId(slicesRef.current, [key], selectedSliceId) : selectedSliceId;
+    };
+    if (action.type === 'request-public-ip' && action.networkName) {
+      const sliceId = liveOpsSliceId();
+      if (sliceId) setPublicIpModal({ sliceId, networkName: action.networkName });
+      return;
+    }
+    if (action.type === 'manage-ssh-keys') {
+      const sliceId = liveOpsSliceId();
+      if (!sliceId) return;
+      const entry = slicesRef.current.find(s => s.id === sliceId);
+      setSshKeyModal({
+        sliceId,
+        sliceName: entry?.name || action.sliceNames?.[0] || selectedSliceName || sliceId,
+        nodeNames: action.elements.map(el => el.name).filter(Boolean),
+      });
+      return;
+    }
     if (action.type === 'terminal') {
       handleOpenTerminals(action.elements, action.sliceNames?.[0]);
     } else if (action.type === 'delete') {
@@ -4592,7 +4780,14 @@ export default function App() {
         for (const name of action.sliceNames!) {
           // The graph context menu only knows names; map to the id when the
           // slice is loaded (the backend resolves either).
-          const id = slicesRef.current.find(s => s.name === name)?.id ?? name;
+          // Never a project member's slice: those are read-only.
+          const target = slicesRef.current.find(s => s.id === name)
+            ?? slicesRef.current.find(s => s.name === name && !s.read_only);
+          if (target?.read_only) {
+            addError(readOnlyActionError(slicesRef.current, target.id, 'delete-slice') || 'Read-only slice');
+            continue;
+          }
+          const id = target?.id ?? name;
           try { await handleDeleteSliceById(id); } catch (e: any) { addError(e.message); }
         }
         handleRefreshSlices();
@@ -4604,10 +4799,13 @@ export default function App() {
     } else if (action.type === 'save-vm-template' && action.nodeName) {
       handleSaveVmTemplate(action.nodeName);
     } else if (action.type === 'apply-recipe' && action.recipeName && action.nodeName) {
-      handleExecuteRecipe(action.recipeName, action.nodeName);
+      // Federated graph nodes carry their member slice; run there, not on
+      // whatever FABRIC slice happens to be selected.
+      handleExecuteRecipe(action.recipeName, action.nodeName,
+        actionTargetSliceId(action.elements as Array<Record<string, unknown>>, selectedSliceId));
     } else if (action.type === 'open-client' && action.elements.length > 0) {
       const el = action.elements[0];
-      setClientTarget({ sliceName: selectedSliceName, nodeName: el.name, port: action.port || 80 });
+      setClientTarget({ sliceName: selectedSliceSshTarget, nodeName: el.name, port: action.port || 80 });
       setCurrentView('slices'); setSlicesSubView('apps');
     } else if (action.type === 'open-boot-log' && action.sliceNames && action.sliceNames.length > 0) {
       const sn = action.sliceNames[0];
@@ -4671,7 +4869,34 @@ export default function App() {
           setErrors(prev => [...prev, `Boot config failed for ${action.nodeName}: ${e.message}`]);
         });
     }
-  }, [handleOpenTerminals, handleDeleteElements, handleDeleteSliceById, handleRefreshSlices, handleDeleteComponent, handleDeleteFacilityPort, handleSaveVmTemplate, handleExecuteRecipe, selectedSliceId, handleOpenChameleonTerminal, handleDeleteChameleonInstanceFromTopology, handleRunFullBootConfigPipeline, selectedSliceName, appendBuildLog]);
+  }, [handleOpenTerminals, handleDeleteElements, handleDeleteSliceById, handleRefreshSlices, handleDeleteComponent, handleDeleteFacilityPort, handleSaveVmTemplate, handleExecuteRecipe, selectedSliceId, handleOpenChameleonTerminal, handleDeleteChameleonInstanceFromTopology, handleRunFullBootConfigPipeline, selectedSliceName, selectedSliceSshTarget, appendBuildLog, addError]);
+
+  // Context actions from the FABRIC topology and table views, which act on the
+  // selected FABRIC slice. A project member's slice is read-only, and these
+  // actions address it by name, which may also be one of the user's own; only
+  // SSH-based actions (resolved by UUID) run on it. Chameleon and federated
+  // views use handleContextAction directly.
+  const handleFabricContextAction = useCallback((action: ContextMenuAction) => {
+    const blocked = readOnlyActionError(slicesRef.current, selectedSliceId, action.type);
+    if (blocked) {
+      addError(blocked);
+      return;
+    }
+    handleContextAction(action);
+  }, [handleContextAction, selectedSliceId, addError]);
+
+  // Context actions from the table view. Slice-level actions name the row's
+  // slice (id, or a project member's UUID for SSH), so the guard checks that
+  // slice; resource rows without one act on the selected slice as before.
+  const handleTableContextAction = useCallback((action: ContextMenuAction) => {
+    const blocked = readOnlyActionError(
+      slicesRef.current, tableActionTargetId(slicesRef.current, action.sliceNames, selectedSliceId), action.type);
+    if (blocked) {
+      addError(blocked);
+      return;
+    }
+    handleContextAction(action);
+  }, [handleContextAction, selectedSliceId, addError]);
 
   const handleCloseTerminal = useCallback((id: string) => {
     setTerminalTabs((prev) => prev.filter((t) => t.id !== id));
@@ -4915,6 +5140,11 @@ export default function App() {
             appendBuildLog(logKey, { type: 'build', message: '\u2713 weave script complete' });
           } else {
             appendBuildLog(logKey, { type: 'error', message: `weave script exited (status: ${resp.status})` });
+            // Plain-language cause + action from the end of the log (never one without the other).
+            if (resp.explanation?.cause && resp.explanation?.action) {
+              appendBuildLog(logKey, { type: 'error', message: `Likely cause: ${resp.explanation.cause}` });
+              appendBuildLog(logKey, { type: 'build', message: `What to do: ${resp.explanation.action}` });
+            }
           }
           setSliceBootRunning(prev => ({ ...prev, [logKey]: false }));
           // Refresh active runs list so LibrariesPanel updates the badge
@@ -5123,6 +5353,11 @@ export default function App() {
   }, []);
 
   // --- Memoized values and stable callbacks for panel props ---
+  const failedSliceRef = useMemo(
+    () => (sliceData?.id ? { id: sliceData.id, name: sliceData.name, state: sliceData.state } : null),
+    [sliceData?.id, sliceData?.name, sliceData?.state]
+  );
+
   const sliceContextJson = useMemo(
     () => sliceData ? JSON.stringify(sliceData, null, 2) : undefined,
     [sliceData]
@@ -5198,6 +5433,23 @@ export default function App() {
     setSelectedAiTool(toolId);
     setCurrentView('ai');
   }, []);
+  // Title bar "Ask LoomAI": toggle the sidebar assistant panel. Opening it
+  // mirrors the assistant-draft handoff (close overlays, move to a view with
+  // side panels, expand the chat panel); FABRIC is the fallback view because
+  // it is always available.
+  const assistantPanelShowing = !settingsOpen && !helpOpen && !panelLayout.chat.collapsed
+    && (currentView === 'slices' || currentView === 'artifacts' || currentView === 'infrastructure' || currentView === 'chameleon' || currentView === 'sphere');
+  const handleAskLoomAI = useCallback(() => {
+    if (assistantPanelShowing) {
+      setPanelLayout(prev => ({ ...prev, chat: { ...prev.chat, collapsed: true } }));
+      return;
+    }
+    setSettingsOpen(false);
+    setHelpOpen(false);
+    const v = currentViewRef.current;
+    if (!(v === 'slices' || v === 'artifacts' || v === 'infrastructure' || v === 'chameleon' || v === 'sphere')) setCurrentView('infrastructure');
+    setPanelLayout(prev => (prev.chat.collapsed ? { ...prev, chat: { ...prev.chat, collapsed: false } } : prev));
+  }, [assistantPanelShowing]);
 
   // --- Panel rendering helpers (shared between left/right panel groups) ---
   const showSidePanels = currentView === 'slices' || currentView === 'artifacts' || currentView === 'infrastructure' || currentView === 'chameleon' || currentView === 'sphere';
@@ -5427,6 +5679,7 @@ export default function App() {
             sliceContext={sliceContextJson}
             onSliceChanged={refreshSliceList}
             persistId="loomai-sidebar"
+            acceptDrafts
           />
         );
       case 'console':
@@ -5443,6 +5696,7 @@ export default function App() {
             errors={errors}
             onClearErrors={handleClearErrors}
             sliceErrors={sliceData?.error_messages ?? []}
+            failedSlice={failedSliceRef}
             bootConfigErrors={bootConfigErrors}
             onClearBootConfigErrors={handleClearBootConfigErrors}
             recipeConsole={recipeConsole}
@@ -5654,6 +5908,10 @@ export default function App() {
 
   return (
     <>
+      <SessionStatusBanner
+        tokenExp={configStatus?.has_token ? configStatus?.token_info?.exp : undefined}
+        onRecheckToken={recheckTokenExpiry}
+      />
       <TitleBar
         dark={dark}
         currentView={currentView}
@@ -5661,7 +5919,12 @@ export default function App() {
         onViewChange={handleViewChange}
         onOpenSettings={handleToggleSettings}
         onOpenHelp={handleOpenHelpCb}
+        onStartTour={startOnboardingTour}
+        onOpenPrivacy={openConsentSettings}
+        onOpenFacilitySettings={openFacilitySettings}
         onGoHome={handleGoHome}
+        onAskLoomAI={handleAskLoomAI}
+        assistantOpen={assistantPanelShowing}
         aiTools={visibleAiTools}
         selectedAiTool={selectedAiTool}
         onLaunchAiTool={handleLaunchAiTool}
@@ -5676,6 +5939,9 @@ export default function App() {
       />
 
       <HelpContextMenu onOpenHelp={handleOpenHelp} />
+
+      {/* "Did the assistant help?" — non-blocking, one question per failure episode */}
+      <FeedbackEpisodePrompt />
 
       {/* Help overlay */}
       {helpOpen && (
@@ -5692,6 +5958,7 @@ export default function App() {
       {settingsOpen && !helpOpen && (
         <div style={{ flex: 1, display: 'flex', overflow: 'hidden' }}>
           <ConfigureView
+            initialSection={settingsInitialSection}
             hiddenProjects={hiddenProjects}
             onHiddenProjectsChange={setHiddenProjects}
             allProjects={projects}
@@ -5828,6 +6095,20 @@ export default function App() {
               if (!selectedSliceId) return;
               handleSubmit();
             }} disabled={!selectedSliceId} title="Submit selected slice">Submit</button>
+            <button className="fabric-bar-action-btn" data-testid="fabric-bar-save-weave"
+              onClick={handleSaveSliceTemplate}
+              disabled={!selectedSliceId || !!sliceData?.read_only}
+              title="Save this slice as a reusable weave in My Artifacts, with a notebook that re-creates it">Save as Weave</button>
+            <button className="fabric-bar-action-btn" data-testid="fabric-bar-clone-slice" onClick={async () => {
+              if (!selectedSliceId) return;
+              const name = await promptDialog('Name for the copy:', {
+                title: 'Clone Slice',
+                confirmLabel: 'Clone',
+                placeholder: `${selectedSliceName || 'slice'}-copy`,
+              });
+              if (name && name.trim()) handleCloneSlice(name.trim());
+            }} disabled={!selectedSliceId || !!sliceData?.read_only}
+              title="Copy this slice's topology into a new draft you can edit and submit">Clone</button>
             <button className="fabric-bar-action-btn" onClick={handleCheckAvailability}
               data-testid="fabric-bar-check-availability"
               disabled={!selectedSliceId || checkingAvailability} title="Check if resources are available for this slice">
@@ -6177,6 +6458,39 @@ export default function App() {
               onStartTour={(id: string) => startTour(id)}
               hasToken={configStatus?.has_token ?? undefined}
               tokenExpired={configStatus?.has_token && configStatus?.token_info?.exp ? configStatus.token_info.exp * 1000 < Date.now() : false}
+              projectName={projectName}
+              onSwitchProject={() => { setSettingsInitialSection('projects'); setSettingsOpen(true); }}
+              // Hosted only: the hub injects the token at sign-in, so signing in again
+              // goes through the hub (handleLogout redirects to /hub/logout there).
+              onRelogin={handleLogout}
+              // "Needs attention" offers renew/fix actions: the user's own slices only.
+              slices={ownSlices}
+              activeRuns={activeRuns}
+              onOpenSlice={(id: string) => {
+                setSelectedSliceId(id);
+                setCurrentView('infrastructure');
+                setInfraSubView('topology');
+              }}
+              onShowAllSlices={() => { setCurrentView('infrastructure'); setInfraSubView('table'); }}
+              onNewSlice={async () => {
+                const name = await promptDialog('Slice name:', { title: 'New FABRIC Slice', confirmLabel: 'Create', placeholder: 'Slice name' });
+                if (!name) return;
+                try {
+                  const data = await api.createSlice(name);
+                  handleSliceUpdated(data);
+                  const newId = data.id || '';
+                  setSelectedSliceId(newId);
+                  setSlices(prev => (prev.some(s => s.id === newId) ? prev : [...prev, { name, id: newId, state: 'Draft' }]));
+                  setCurrentView('infrastructure');
+                  setInfraSubView('topology');
+                } catch (e: any) { addError(e.message); }
+              }}
+              onViewRunLog={handleViewRunOutput}
+              onBrowseWeaves={() => handleNavigateToMarketplace('weave')}
+              onSlicesChanged={refreshSliceList}
+              consentPrompt={onboarding.consentPending && !activeTourId && !onboarding.consentModalOpen ? (
+                <ConsentPrompt variant="card" onAnswer={onboarding.answerConsent} onOpenSettings={openConsentSettings} />
+              ) : null}
             />
           ) : currentView === 'artifacts' ? (
             editingArtifactDirName ? (
@@ -6219,14 +6533,18 @@ export default function App() {
                 recipes={recipes}
                 bootNodeStatus={sliceBootNodeStatus[selectedSliceName] ?? {}}
                 preserveLayout
-                onLayoutChange={setLayout}
+                savedLayout={sliceData?.layout ?? null}
+                onSaveLayout={sliceData && !sliceData.read_only ? handleSaveTopologyLayout : undefined}
+                onLayoutChange={handleTopologyLayoutChange}
                 onNodeClick={handleNodeClick}
                 onEdgeClick={handleEdgeClick}
                 onBackgroundClick={handleBackgroundClick}
-                onContextAction={handleContextAction}
+                onContextAction={handleFabricContextAction}
               />
             ) : infraSubView === 'table' ? (
               <AllSliversView
+                // Rows are keyed by slice id, so project members' slices
+                // (read-only, owner column) sit beside same-named own ones.
                 slices={slices}
                 dark={dark}
                 selectedSliceId={selectedSliceId}
@@ -6245,7 +6563,7 @@ export default function App() {
                   await api.archiveAllTerminal();
                   handleRefreshSlices();
                 }}
-                onContextAction={handleContextAction}
+                onContextAction={handleTableContextAction}
                 nodeActivity={nodeActivity}
                 recipes={recipes}
                 refreshKey={sliceRefreshKey}
@@ -6255,7 +6573,7 @@ export default function App() {
               />
             ) : infraSubView === 'storage' ? (
               <FileTransferView
-                sliceName={selectedSliceName}
+                sliceName={selectedSliceSshTarget}
                 sliceData={sliceData}
               />
             ) : infraSubView === 'map' ? (
@@ -6279,13 +6597,13 @@ export default function App() {
             ) : infraSubView === 'apps' ? (
               <ClientView
                 slices={slices}
-                selectedSliceName={selectedSliceName}
+                selectedSliceName={selectedSliceSshTarget}
                 sliceData={sliceData}
                 clientTarget={clientTarget}
                 onTargetChange={setClientTarget}
               />
             ) : infraSubView === 'calendar' ? (
-              <ResourceCalendar sites={infraSites} slices={slices} />
+              <ResourceCalendar sites={infraSites} slices={ownSlices} onSlicesChanged={handleRefreshSlices} />
             ) : infraSubView === 'resources' ? (
               <div style={{ display: 'flex', flexDirection: 'column', flex: 1, overflow: 'hidden' }}>
                 <div className="resource-category-bar">
@@ -6762,11 +7080,11 @@ export default function App() {
                 chameleonInstances={chameleonEnabled ? chameleonInstances : undefined}
               />
             ) : slicesSubView === 'calendar' ? (
-              <ResourceCalendar sites={infraSites} slices={slices} />
+              <ResourceCalendar sites={infraSites} slices={ownSlices} onSlicesChanged={handleRefreshSlices} />
             ) : (
               <ClientView
                 slices={slices}
-                selectedSliceName={selectedSliceName}
+                selectedSliceName={selectedSliceSshTarget}
                 sliceData={sliceData}
                 clientTarget={clientTarget}
                 onTargetChange={setClientTarget}
@@ -6814,6 +7132,7 @@ export default function App() {
             errors={errors}
             onClearErrors={handleClearErrors}
             sliceErrors={sliceData?.error_messages ?? []}
+            failedSlice={failedSliceRef}
             bootConfigErrors={bootConfigErrors}
             onClearBootConfigErrors={handleClearBootConfigErrors}
             fullWidth={consoleFullWidth || !showSidePanels}
@@ -6985,6 +7304,75 @@ export default function App() {
             <div className="template-modal-actions">
               <button onClick={() => setShowFederatedSubsliceDialog(false)}>Cancel</button>
             </div>
+        </Modal>
+      )}
+
+      {publicIpModal && (
+        <PublicIpModal
+          sliceId={publicIpModal.sliceId}
+          networkName={publicIpModal.networkName}
+          onClose={() => setPublicIpModal(null)}
+          onSliceChanged={(data) => {
+            if (publicIpModal.sliceId === selectedSliceId) updateSliceAndValidate(data);
+            handleRefreshSlices();
+          }}
+        />
+      )}
+      {sshKeyModal && (
+        <SshKeyModal
+          sliceId={sshKeyModal.sliceId}
+          sliceName={sshKeyModal.sliceName}
+          nodeNames={sshKeyModal.nodeNames}
+          onClose={() => setSshKeyModal(null)}
+        />
+      )}
+
+      {savedWeave && (
+        <Modal overlayClassName="toolbar-modal-overlay" className="toolbar-modal" onClose={() => setSavedWeave(null)} data-testid="saved-weave-modal">
+          <h4>Saved as a weave</h4>
+          <p>
+            <strong>{savedWeave.name}</strong> is now in <strong>My Artifacts</strong>. Load it any time to get this
+            topology back as a new draft, or run it to create the slice in one step.
+          </p>
+          {savedWeave.notebook ? (
+            <p>
+              It includes a notebook, <code>{savedWeave.notebook}</code>, that re-creates the slice with FABlib and is
+              ready for you to extend.
+            </p>
+          ) : (
+            <p>No notebook was generated because the topology could not be exported; the weave itself still works.</p>
+          )}
+          <div className="toolbar-modal-actions">
+            <button onClick={() => setSavedWeave(null)} data-testid="saved-weave-done">Done</button>
+            <button onClick={() => { setSavedWeave(null); setCurrentView('artifacts'); }} data-testid="saved-weave-view">
+              View in Artifacts
+            </button>
+            {savedWeave.notebook && (
+              <button
+                className="success"
+                data-testid="saved-weave-open-notebook"
+                disabled={savedWeaveOpening}
+                onClick={async () => {
+                  setSavedWeaveOpening(true);
+                  try {
+                    const result = await api.launchNotebook(savedWeave.dirName);
+                    if (result.status === 'running' && result.jupyter_path) {
+                      handleLaunchNotebook(result.jupyter_path);
+                      setSavedWeave(null);
+                    } else {
+                      addError('JupyterLab is starting but not responding yet. Try "Open notebook" again in a moment.');
+                    }
+                  } catch (e: any) {
+                    addError(`Could not open the notebook: ${e.message}`);
+                  } finally {
+                    setSavedWeaveOpening(false);
+                  }
+                }}
+              >
+                {savedWeaveOpening ? 'Opening…' : 'Open notebook in JupyterLab'}
+              </button>
+            )}
+          </div>
         </Modal>
       )}
 
@@ -7328,15 +7716,29 @@ export default function App() {
         steps={activeTourSteps}
         step={tourStep}
         onStepChange={setTourStep}
-        onDismiss={dismissTour}
-        onClose={closeTour}
+        onDismiss={endTour}
+        onClose={endTour}
         onOpenSettings={() => setSettingsOpen(true)}
         onCloseSettings={() => setSettingsOpen(false)}
         settingsOpen={settingsOpen}
         onSwitchView={setCurrentView}
         currentView={currentView}
         tourContext={tourContext}
+        dontShowAgain={activeTourId === ONBOARDING_TOUR_ID && onboarding.state ? {
+          checked: !onboarding.state.show_tour_on_login,
+          onChange: (checked: boolean) => { onboarding.setShowTourOnLogin(!checked); },
+        } : undefined}
       />
+
+      {/* "Help Improve LoomAI" question after the onboarding tour, until answered */}
+      {onboarding.consentModalOpen && !activeTourId && (
+        <ConsentPrompt
+          variant="modal"
+          onAnswer={onboarding.answerConsent}
+          onOpenSettings={openConsentSettings}
+          onDismiss={onboarding.dismissConsentModal}
+        />
+      )}
 
       {/* Post-login project picker modal */}
       {availabilityResult && (

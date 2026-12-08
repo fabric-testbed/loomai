@@ -1,0 +1,44 @@
+# Overlay merged on top of otel-collector-config.yaml when
+# observability.langfuse.enabled is set: a dedicated relay for the assistant's
+# Langfuse spans (app/langfuse_capture.py, relay mode).
+#
+# Why a relay: a Langfuse secret key can read every trace in the project, and
+# every hub user has a shell in their own container, so user pods must never
+# hold it. Pods send to this receiver without credentials; the collector adds
+# them (basicauth extension, keys from a Kubernetes Secret).
+#
+# Isolation: this receiver/pipeline carries consented, redacted conversation
+# content, so it is kept entirely separate from the content-free telemetry
+# pipelines (no shared receiver, processor chain or exporter). Lists replace
+# on merge, so service.extensions repeats health_check.
+receivers:
+  otlp/langfuse:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4319
+
+extensions:
+  basicauth/langfuse:
+    client_auth:
+      username: ${env:LANGFUSE_PUBLIC_KEY}
+      password: ${env:LANGFUSE_SECRET_KEY}
+
+exporters:
+  otlphttp/langfuse:
+    endpoint: ${env:LANGFUSE_HOST}/api/public/otel   # exporter appends /v1/traces
+    auth:
+      authenticator: basicauth/langfuse
+    headers:
+      x-langfuse-ingestion-version: "4"
+    compression: gzip
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 300s
+
+service:
+  extensions: [health_check, basicauth/langfuse]
+  pipelines:
+    traces/langfuse:
+      receivers: [otlp/langfuse]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/langfuse]

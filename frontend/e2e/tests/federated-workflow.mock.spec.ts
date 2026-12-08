@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { mockAllApis } from '../fixtures/api-mocks';
-import { acceptAppDialog, completeAppPrompt, dismissAppDialogIfVisible } from '../helpers/gui-helpers';
+import { acceptAppDialog, completeAppPrompt, dismissAppDialogIfVisible, openTitleView } from '../helpers/gui-helpers';
 import {
   makeChameleonInstance,
   makeChameleonLease,
@@ -58,8 +58,7 @@ test.describe('Federated mocked slice workflow', () => {
     });
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await expect(page.getByTestId('federated-bar')).toBeVisible({ timeout: 10_000 });
     await page.getByTestId('federated-bar-slice-select').selectOption(federatedSlice.id);
     await page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="slices"]').click();
@@ -123,8 +122,7 @@ test.describe('Federated mocked slice workflow', () => {
     });
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await page.getByTestId('federated-bar-slice-select').selectOption(federatedSlice.id);
     await page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="topology"]').click();
     await expect(page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="topology"]')).toHaveClass(/active/);
@@ -135,12 +133,10 @@ test.describe('Federated mocked slice workflow', () => {
     fabricSlice.nodes[0].reservation_state = 'Active';
     fabricSlice.nodes[0].management_ip = '198.51.100.91';
 
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^FABRIC$/ }).click();
+    await openTitleView(page, /^FABRIC$/);
     await expect(page.getByTestId('fabric-bar')).toBeVisible();
 
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await expect(page.getByTestId('federated-bar')).toBeVisible();
     await expect(page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="topology"]')).toHaveClass(/active/);
     await expect.poll(() => graphRequests).toBeGreaterThan(requestsBeforeSwitch);
@@ -151,8 +147,7 @@ test.describe('Federated mocked slice workflow', () => {
     const federatedSlice = scenario.federatedSlices[0] as any;
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await expect(page.getByTestId('federated-bar')).toBeVisible({ timeout: 10_000 });
     await page.getByTestId('federated-bar-slice-select').selectOption(federatedSlice.id);
 
@@ -208,8 +203,7 @@ test.describe('Federated mocked slice workflow', () => {
     });
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await expect(page.getByTestId('federated-bar')).toBeVisible({ timeout: 10_000 });
     await page.getByTestId('federated-bar-slice-select').selectOption(federatedSlice.id);
     await page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="slices"]').click();
@@ -255,8 +249,7 @@ test.describe('Federated mocked slice workflow', () => {
     const getFederated = () => (scenario.federatedSlices as any[]).find(slice => slice.id === federatedId);
 
     await page.goto('/');
-    await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-    await page.locator('.title-pill-option', { hasText: /^Federated Slice$/ }).click();
+    await openTitleView(page, /^Federated slices$/);
     await expect(page.getByTestId('federated-bar')).toBeVisible({ timeout: 10_000 });
 
     await page.getByTestId('federated-bar-new-slice').click();

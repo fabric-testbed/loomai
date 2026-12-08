@@ -65,6 +65,40 @@ export function getTerminalSession(id: string): TerminalSession | undefined {
   return sessions.get(id);
 }
 
+// --- Keyboard focus follows the active tab ---------------------------------
+// Activating a terminal tab should let the user type straight away, without a
+// second click inside the terminal. The tab bar asks for focus by tab id; it
+// is granted now if the terminal is on screen, or by TerminalHost as soon as
+// it is (a tab shown for the first time mounts its terminal lazily).
+
+const FOCUS_REQUEST_TTL_MS = 3000;
+let pendingFocus: { id: string; at: number } | null = null;
+
+function isOnScreen(el: HTMLElement): boolean {
+  return el.isConnected && el.getClientRects().length > 0;
+}
+
+/** Give keyboard focus to terminal `id` if it has a pending request and is visible. */
+export function grantTerminalFocus(id: string): boolean {
+  if (!pendingFocus || pendingFocus.id !== id) return false;
+  if (Date.now() - pendingFocus.at > FOCUS_REQUEST_TTL_MS) {
+    pendingFocus = null;
+    return false;
+  }
+  const session = sessions.get(id);
+  if (!session || !isOnScreen(session.containerEl)) return false;
+  pendingFocus = null;
+  try { session.term.focus(); } catch { /* terminal disposed */ }
+  return true;
+}
+
+/** Ask for keyboard focus on the terminal in tab `id` (a user tab activation). */
+export function requestTerminalFocus(id: string): void {
+  pendingFocus = { id, at: Date.now() };
+  // After React has shown the tab's panel.
+  requestAnimationFrame(() => requestAnimationFrame(() => { grantTerminalFocus(id); }));
+}
+
 export function hasTerminalSession(id: string): boolean {
   return sessions.has(id);
 }

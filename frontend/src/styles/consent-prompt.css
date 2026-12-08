@@ -1,0 +1,59 @@
+/* "Help Improve LoomAI" consent prompt: modal after the onboarding tour, card on the landing page. */
+.toolbar-modal.consent-prompt {
+  width: 520px;
+  max-width: calc(100vw - 32px);
+}
+
+.consent-prompt-lead {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.consent-prompt-note {
+  font-size: 12px;
+  color: var(--fabric-text-muted);
+}
+
+.consent-prompt-link {
+  background: none;
+  border: none;
+  color: #27aae1;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0;
+  font-size: inherit;
+  box-shadow: none;
+}
+
+.consent-prompt-link:hover {
+  text-decoration: underline;
+}
+
+.consent-prompt-error {
+  font-size: 12px;
+  color: var(--fabric-coral, #e25241);
+}
+
+.consent-card {
+  background: var(--fabric-white);
+  border: 1px solid var(--fabric-border-solid);
+  border-top: 3px solid var(--fabric-teal, #008e7a);
+  border-radius: 12px;
+  padding: 16px 20px;
+  margin: 0 auto 20px;
+  max-width: 960px;
+}
+
+.consent-card h4 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.consent-card p {
+  margin: 0 0 8px;
+}
+
+[data-theme="dark"] .consent-card {
+  background: #1a2540;
+  border-color: #2a3a5a;
+}

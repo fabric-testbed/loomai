@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import re
 from typing import Any
 
@@ -30,7 +32,29 @@ from kubernetes_asyncio.client import (
     V1PersistentVolumeClaimVolumeSource,
 )
 
+from app.auth.pod_token import create_pod_activity_token
 from app.config import settings
+
+logger = logging.getLogger(__name__)
+
+
+def configured_extra_env() -> dict[str, str]:
+    """Parse SINGLEUSER_EXTRA_ENV (a JSON object) into string env vars.
+
+    A malformed value is logged and ignored rather than breaking every spawn.
+    """
+    raw = (settings.SINGLEUSER_EXTRA_ENV or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        logger.warning("SINGLEUSER_EXTRA_ENV is not valid JSON; ignoring it")
+        return {}
+    if not isinstance(data, dict):
+        logger.warning("SINGLEUSER_EXTRA_ENV is not a JSON object; ignoring it")
+        return {}
+    return {str(k): ("" if v is None else str(v)) for k, v in data.items()}
 
 
 def sanitize_username(username: str) -> str:
@@ -86,6 +110,9 @@ def build_pod_manifest(
         V1EnvVar(name="FABRIC_TOKEN_LOCATION", value="/home/fabric/work/fabric_config/id_token.json"),
         V1EnvVar(name="LOOMAI_BASE_PATH", value=base_path),
         V1EnvVar(name="LOOMAI_HUB_URL", value=settings.HUB_BASE_URL),
+        # Lets the backend tell the hub it is running a job, so the idle
+        # culler does not stop the pod mid-run (app/routes/activity.py).
+        V1EnvVar(name="LOOMAI_HUB_ACTIVITY_TOKEN", value=create_pod_activity_token(username)),
         # CILogon tokens injected from K8s Secret
         V1EnvVar(
             name="CILOGON_ID_TOKEN",
@@ -108,8 +135,33 @@ def build_pod_manifest(
             ),
         ),
     ]
+    # At-rest encryption master secret (secrets.atRest in the chart). Added
+    # ahead of extra_env; neither per-spawn nor chart extras may shadow it. It is
+    # not optional: a missing Secret should fail the spawn loudly rather than
+    # silently start a pod that cannot read the user's encrypted settings.
+    if settings.SINGLEUSER_SECRET_KEY_SECRET:
+        env_vars.append(
+            V1EnvVar(
+                name="LOOMAI_SECRET_KEY",
+                value_from=V1EnvVarSource(
+                    secret_key_ref=V1SecretKeySelector(
+                        name=settings.SINGLEUSER_SECRET_KEY_SECRET,
+                        key=settings.SINGLEUSER_SECRET_KEY_SECRET_KEY or "LOOMAI_SECRET_KEY",
+                        optional=False,
+                    ),
+                ),
+            )
+        )
     if extra_env:
         for k, v in extra_env.items():
+            if k == "LOOMAI_SECRET_KEY" and settings.SINGLEUSER_SECRET_KEY_SECRET:
+                continue
+            env_vars.append(V1EnvVar(name=k, value=v))
+    # Chart-level extras (e.g. OTEL_*) fill in only names nothing above has set:
+    # hub-managed variables and per-spawn values always win.
+    already = {e.name for e in env_vars}
+    for k, v in configured_extra_env().items():
+        if k not in already:
             env_vars.append(V1EnvVar(name=k, value=v))
 
     # Volume mounts — only the user storage PVC

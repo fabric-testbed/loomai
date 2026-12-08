@@ -2,10 +2,13 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import '../styles/bottom-panel.css';
 import type { ValidationIssue, SliceErrorMessage } from '../types/fabric';
+import FailureExplanationCard from './FailureExplanationCard';
+import type { FailureSliceRef } from './FailureExplanationCard';
+import { pickRootError } from '../utils/assistantHandoff';
 
 const LogView = React.lazy(() => import('./LogView'));
 const TerminalHost = React.lazy(() => import('./TerminalHost'));
-import { destroyTerminalSession } from '../utils/terminalStore';
+import { destroyTerminalSession, requestTerminalFocus } from '../utils/terminalStore';
 import {
   type SplitDirection, type SplitNode, type LeafNode, type LayoutNode,
   type DropZone, type DragState, type ConsoleDragData,
@@ -58,6 +61,8 @@ interface BottomPanelProps {
   errors: string[];
   onClearErrors: () => void;
   sliceErrors: SliceErrorMessage[];
+  /** The selected slice, for the "Explain this failure" button in Slice Errors. */
+  failedSlice?: FailureSliceRef | null;
   bootConfigErrors: BootConfigError[];
   onClearBootConfigErrors?: () => void;
   fullWidth?: boolean;
@@ -103,7 +108,7 @@ function loadExtraLocalTerms(panelId: string): string[] {
   return [];
 }
 
-export default React.memo(function BottomPanel({ terminals, onCloseTerminal, validationIssues, validationValid, sliceState, dirty, errors, onClearErrors, sliceErrors, bootConfigErrors, onClearBootConfigErrors, fullWidth = true, onToggleFullWidth, showWidthToggle = false, leftOffset = 0, rightOffset = 0, expanded, onExpandedChange, panelHeight, onPanelHeightChange, recipeConsole, recipeRunning, onClearRecipeConsole, sliceBootLogs, sliceBootRunning, onClearSliceBootLog, openBootLogSlices, onOpenBootLog, onCloseBootLog, panelId = 'bottom', excludeTabIds = [], onReceiveExternalTab }: BottomPanelProps) {
+export default React.memo(function BottomPanel({ terminals, onCloseTerminal, validationIssues, validationValid, sliceState, dirty, errors, onClearErrors, sliceErrors, failedSlice, bootConfigErrors, onClearBootConfigErrors, fullWidth = true, onToggleFullWidth, showWidthToggle = false, leftOffset = 0, rightOffset = 0, expanded, onExpandedChange, panelHeight, onPanelHeightChange, recipeConsole, recipeRunning, onClearRecipeConsole, sliceBootLogs, sliceBootRunning, onClearSliceBootLog, openBootLogSlices, onOpenBootLog, onCloseBootLog, panelId = 'bottom', excludeTabIds = [], onReceiveExternalTab }: BottomPanelProps) {
   const setExpanded = onExpandedChange;
   const setPanelHeight = onPanelHeightChange;
 
@@ -186,6 +191,7 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
     localTermCounter.current++;
     const newId = `local-term-${localTermCounter.current}`;
     setExtraLocalTerminals(prev => [...prev, newId]);
+    requestTerminalFocus(newId);
     setLayout(prev => updateLeaf(prev, leafId, l => ({
       ...l,
       tabIds: [...l.tabIds, newId],
@@ -319,6 +325,8 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
 
   // --- activateTab helper ---
   const activateTab = useCallback((tabId: string) => {
+    // Typing should work right after the tab is shown (no-op for non-terminal tabs).
+    requestTerminalFocus(tabId);
     setLayout(prev => {
       const leaf = findLeafByTab(prev, tabId);
       if (!leaf || leaf.activeTabId === tabId) return prev;
@@ -736,7 +744,7 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
       case 'slice-errors':
         return (
           <div style={{ display: isActive ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
-            <SliceErrorsView errors={sliceErrors} bootConfigErrors={bootConfigErrors} onClearBootConfigErrors={onClearBootConfigErrors} />
+            <SliceErrorsView errors={sliceErrors} slice={failedSlice} bootConfigErrors={bootConfigErrors} onClearBootConfigErrors={onClearBootConfigErrors} />
           </div>
         );
       case 'errors':
@@ -1189,59 +1197,13 @@ export function SingleSliceBootLogView({
 
 // --- Slice Errors View ---
 
-interface ErrorDiagnosis {
-  category: string;
-  summary: string;
-  remedy: string;
-}
-
-function diagnoseError(message: string): ErrorDiagnosis {
-  const msg = message.toLowerCase();
-  if (msg.includes('could not find image') || msg.includes('image not found')) {
-    const match = message.match(/image\s+([\w_]+)/i);
-    const imageName = match?.[1] || 'the requested image';
-    return {
-      category: 'Image Not Found',
-      summary: `The image "${imageName}" is not available on the target site.`,
-      remedy: 'Change the node image to one available on the target site (e.g. default_ubuntu_22, default_centos_9), or try a different site.',
-    };
-  }
-  if (msg.includes('insufficient resources') || msg.includes('no hosts available')) {
-    return {
-      category: 'Insufficient Resources',
-      summary: 'The target site does not have enough resources to provision this node.',
-      remedy: 'Try a different site with more available resources, reduce the node size (cores/RAM/disk), or remove specialized components (GPUs, SmartNICs) that may have limited availability.',
-    };
-  }
-  if (msg.includes('closing reservation due to failure in slice')) {
-    return {
-      category: 'Cascade Failure',
-      summary: 'This resource was closed because another resource in the slice failed.',
-      remedy: 'Fix the root-cause failure on the other node/network first, then resubmit.',
-    };
-  }
-  if (msg.includes('predecessor reservation') && msg.includes('terminal state')) {
-    return {
-      category: 'Dependency Failure',
-      summary: 'A network or dependent resource failed because its parent node failed first.',
-      remedy: 'Fix the root-cause failure on the parent node, then resubmit.',
-    };
-  }
-  if (msg.includes('expired') || msg.includes('lease')) {
-    return {
-      category: 'Lease Expired',
-      summary: 'The slice lease expired and the resources were reclaimed.',
-      remedy: 'Create a new slice. Use a longer lease period or renew the lease before it expires.',
-    };
-  }
-  return {
-    category: 'Error',
-    summary: message.length > 200 ? message.slice(0, 200) + '...' : message,
-    remedy: 'Review the error message for details. You may need to adjust the slice configuration and resubmit.',
-  };
-}
-
-export function SliceErrorsView({ errors, bootConfigErrors, onClearBootConfigErrors }: { errors: SliceErrorMessage[]; bootConfigErrors: BootConfigError[]; onClearBootConfigErrors?: () => void }) {
+/**
+ * Slice and boot-config failures, each as a plain-language card (cause, what
+ * to do) over the raw text. Explanations come from the backend catalog
+ * (app/failure_explainer.py); one "Explain this failure" button, on the root
+ * cause, hands the failure to the assistant.
+ */
+export function SliceErrorsView({ errors, slice, bootConfigErrors, onClearBootConfigErrors }: { errors: SliceErrorMessage[]; slice?: FailureSliceRef | null; bootConfigErrors: BootConfigError[]; onClearBootConfigErrors?: () => void }) {
   const hasSliceErrors = errors && errors.length > 0;
   const hasBootErrors = bootConfigErrors && bootConfigErrors.length > 0;
 
@@ -1254,34 +1216,36 @@ export function SliceErrorsView({ errors, bootConfigErrors, onClearBootConfigErr
   }
 
   const seen = new Set<string>();
-  const diagnosed: Array<{ sliver: string; diagnosis: ErrorDiagnosis; raw: string }> = [];
+  const unique: SliceErrorMessage[] = [];
   if (hasSliceErrors) {
     for (const err of errors) {
-      const key = err.message;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      diagnosed.push({ sliver: err.sliver, diagnosis: diagnoseError(err.message), raw: err.message });
+      if (seen.has(err.message)) continue;
+      seen.add(err.message);
+      unique.push(err);
     }
   }
+  // Lead with the root cause, not "closed due to failure in slice".
+  const root = pickRootError(unique);
+  const ordered = root ? [root, ...unique.filter(e => e !== root)] : unique;
 
   return (
     <div className="bp-validation-container">
-      {diagnosed.length > 0 && (
+      {ordered.length > 0 && (
         <>
           <div className="bp-validation-header error">
-            Slice Failed — {diagnosed.length} error{diagnosed.length !== 1 ? 's' : ''}
+            Slice Failed — {ordered.length} error{ordered.length !== 1 ? 's' : ''}
           </div>
-          {diagnosed.map((d, i) => (
-            <div key={i} className="bp-slice-error-entry">
-              <div className="bp-slice-error-category">
-                {d.diagnosis.category}
-                {d.sliver && <span className="bp-slice-error-sliver"> — {d.sliver}</span>}
-              </div>
-              <div className="bp-slice-error-summary">{d.diagnosis.summary}</div>
-              <div className="bp-slice-error-remedy">
-                <strong>Suggested fix:</strong> {d.diagnosis.remedy}
-              </div>
-            </div>
+          {ordered.map((err, i) => (
+            <FailureExplanationCard
+              key={`${err.sliver}-${i}`}
+              raw={err.message}
+              explanation={err.explanation}
+              source="slice"
+              slice={slice}
+              sliver={err.sliver}
+              showExplainButton={i === 0 && !!slice}
+              data-testid="slice-error-card"
+            />
           ))}
         </>
       )}
@@ -1299,7 +1263,14 @@ export function SliceErrorsView({ errors, bootConfigErrors, onClearBootConfigErr
                 {e.type === 'network' ? 'Network Config' : e.type === 'upload' ? 'File Upload' : 'Command'}
                 <span className="bp-slice-error-sliver"> — {e.node}</span>
               </div>
-              <div className="bp-slice-error-summary">{e.detail}</div>
+              <FailureExplanationCard
+                raw={e.detail}
+                source="boot_config"
+                slice={slice}
+                showExplainButton={i === 0 && !!slice}
+                compact
+                data-testid="boot-error-card"
+              />
             </div>
           ))}
         </>

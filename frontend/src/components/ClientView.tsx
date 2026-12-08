@@ -148,7 +148,11 @@ export default function ClientView({ slices, selectedSliceName, sliceData, clien
         <InAppSelect value={sliceName} onChange={(e) => setSliceName(e.target.value)}>
           <option value="">-- select --</option>
           {slices.filter((s) => s.state === 'StableOK' || s.state === 'ModifyOK').map((s) => (
-            <option key={s.name} value={s.name}>{s.name}</option>
+            // A project member's slice is addressed by UUID (see App's
+            // selectedSliceSshTarget); its name can equal one of the user's own.
+            s.read_only
+              ? <option key={s.id} value={s.id}>{s.name} ({s.owner_email || 'project member'})</option>
+              : <option key={s.id || s.name} value={s.name}>{s.name}</option>
           ))}
         </InAppSelect>
 
@@ -205,7 +209,7 @@ export default function ClientView({ slices, selectedSliceName, sliceData, clien
                   <strong>{t.node_name}</strong>
                   <span className="tunnel-detail">:{t.remote_port}</span>
                   <span className="tunnel-detail">{t.protocol.toUpperCase()}</span>
-                  <span className="tunnel-detail">{t.slice_name}</span>
+                  <span className="tunnel-detail">{slices.find((s) => s.read_only && s.id === t.slice_name)?.name || t.slice_name}</span>
                 </span>
                 {t.status === 'active' && (
                   <span className="tunnel-row-url">{tunnelUrl(t.local_port)}</span>

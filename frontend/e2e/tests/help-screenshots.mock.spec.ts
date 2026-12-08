@@ -3,6 +3,7 @@ import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { mockAllApis } from '../fixtures/api-mocks';
+import { openTitleView } from '../helpers/gui-helpers';
 import {
   configStatus,
   makeChameleonInstance,
@@ -236,8 +237,7 @@ function ensureMarketplaceWeaveInstalled(scenario: any) {
 }
 
 async function openTopView(page: Page, label: RegExp | string) {
-  await page.locator('[data-help-id="titlebar.view"] .title-pill').click();
-  await page.locator('.title-pill-dropdown .title-pill-option', { hasText: label }).first().click();
+  await openTitleView(page, label);
 }
 
 async function hideNextDevTools(page: Page) {
@@ -285,7 +285,7 @@ test.describe('Help screenshot examples', () => {
       animations: 'disabled',
     });
 
-    await openTopView(page, /Federated Slice/);
+    await openTopView(page, /Federated slices/);
     await expect(page.getByTestId('federated-bar')).toBeVisible();
     await page.getByTestId('federated-bar-slice-select').selectOption('docs-federated-id');
     await page.locator('[data-testid="federated-bar-tab"][data-federated-bar-tab="slices"]').click();

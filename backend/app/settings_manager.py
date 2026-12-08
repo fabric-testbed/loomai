@@ -20,7 +20,8 @@ import logging
 import os
 import re
 import shutil
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import datetime, timezone
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +108,86 @@ def _atomic_write_text(path: str, text: str) -> None:
     os.replace(tmp_path, path)
 
 
-def _read_settings_json(path: str) -> dict | None:
-    """Best-effort read of a settings JSON object from *path*."""
+def iter_secret_fields(settings: dict) -> Iterator[Tuple[tuple, dict, str]]:
+    """Yield ``(path, container, key)`` for every secret-bearing settings field.
+
+    This is the single list of secrets in ``settings.json``: it drives at-rest
+    encryption here and masking in the settings API (``routes/config.py``).
+    ``path`` identifies the field across two copies of the settings (custom
+    providers are matched by name, Chameleon sites by site key). Only keys that
+    are present are yielded.
+    """
+    if not isinstance(settings, dict):
+        return
+    ai = settings.get("ai")
+    if isinstance(ai, dict):
+        for k in ("fabric_api_key", "nrp_api_key"):
+            if k in ai:
+                yield ("ai", k), ai, k
+        for idx, cp in enumerate(ai.get("custom_providers") or []):
+            if isinstance(cp, dict) and "api_key" in cp:
+                ident = f"name={cp.get('name')}" if cp.get("name") else f"index={idx}"
+                yield ("ai", "custom_providers", ident, "api_key"), cp, "api_key"
+        lf = ai.get("langfuse")
+        if isinstance(lf, dict) and "secret_key" in lf:
+            yield ("ai", "langfuse", "secret_key"), lf, "secret_key"
+    chm = settings.get("chameleon")
+    if isinstance(chm, dict):
+        pa = chm.get("password_auth")
+        if isinstance(pa, dict) and "password" in pa:
+            yield ("chameleon", "password_auth", "password"), pa, "password"
+        sites = chm.get("sites")
+        if isinstance(sites, dict):
+            for site_key, site in sites.items():
+                if isinstance(site, dict):
+                    for k in ("app_credential_secret", "password"):
+                        if k in site:
+                            yield ("chameleon", "sites", site_key, k), site, k
+    sph = settings.get("sphere")
+    if isinstance(sph, dict):
+        for k in ("password", "token"):
+            if k in sph:
+                yield ("sphere", k), sph, k
+
+
+def _decrypt_secrets_in_place(data: dict) -> dict:
+    """Replace ``enc:v1:`` values in *data* with their plaintext (see secretbox)."""
+    from app import secretbox
+
+    for _path, container, key in iter_secret_fields(data):
+        if secretbox.is_encrypted(container.get(key)):
+            container[key] = secretbox.decrypt(container[key])
+    return data
+
+
+def _encrypt_secrets_for_disk(data: dict, raw_existing: dict | None) -> dict:
+    """Return a copy of *data* with secret fields encrypted for writing.
+
+    A field that reads as empty only because its stored ``enc:v1:`` value could
+    not be decrypted (missing or wrong master secret) keeps that stored value,
+    so running once with the wrong key does not destroy the ciphertext.
+    """
+    from app import secretbox
+
+    undecryptable: dict[tuple, str] = {}
+    if isinstance(raw_existing, dict):
+        for path, container, key in iter_secret_fields(raw_existing):
+            value = container.get(key)
+            if secretbox.is_encrypted(value) and not secretbox.try_decrypt(value)[1]:
+                undecryptable[path] = value
+
+    out = copy.deepcopy(data)
+    for path, container, key in iter_secret_fields(out):
+        value = container.get(key)
+        if not value and path in undecryptable:
+            container[key] = undecryptable[path]
+        elif isinstance(value, str):
+            container[key] = secretbox.encrypt(value)
+    return out
+
+
+def _read_settings_json_raw(path: str) -> dict | None:
+    """Best-effort read of a settings JSON object from *path*, secrets as stored."""
     if not os.path.isfile(path):
         return None
     try:
@@ -118,6 +197,23 @@ def _read_settings_json(path: str) -> dict | None:
     except Exception:
         logger.warning("Failed to read %s", path, exc_info=True)
         return None
+
+
+def _read_settings_json(path: str) -> dict | None:
+    """Best-effort read of a settings JSON object from *path*, secrets decrypted."""
+    data = _read_settings_json_raw(path)
+    return _decrypt_secrets_in_place(data) if data is not None else None
+
+
+def _write_settings_json(path: str, data: dict, raw_existing: dict | None = None) -> None:
+    """Atomically write settings to *path* with secret fields encrypted at rest.
+
+    Every write of ``settings.json`` goes through here, which is also what
+    migrates legacy plaintext secrets to ``enc:v1:`` once a master secret is set.
+    """
+    if raw_existing is None:
+        raw_existing = _read_settings_json_raw(path)
+    _atomic_write_json(path, _encrypt_secrets_for_disk(data, raw_existing))
 
 
 def _has_value(value: Any) -> bool:
@@ -221,7 +317,7 @@ def _heal_root_settings_from_user(path: str, on_disk: dict | None) -> dict | Non
         healed = _deep_merge(on_disk or {}, _portable_config_overlay(user_settings))
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            _atomic_write_json(path, healed)
+            _write_settings_json(path, healed)
             logger.warning("Healed stale root settings fallback from %s", user_path)
         except Exception:
             logger.warning("Failed to heal stale root settings fallback", exc_info=True)
@@ -323,6 +419,11 @@ def get_default_settings() -> dict:
                 # to intentionally disable the backend cap.
                 "max_lease_hours": 6,
             },
+            # Also list the slices other members created in the current
+            # project. They are read-only in LoomAI: viewable, and reachable
+            # over SSH/tunnels when the owner has authorized your slice key
+            # on the VM, but never modified, renewed or deleted from here.
+            "show_project_slices": False,
             "hosts": {
                 "credmgr": "cm.fabric-testbed.net",
                 "orchestrator": "orchestrator.fabric-testbed.net",
@@ -360,11 +461,37 @@ def get_default_settings() -> dict:
                 "claude": True,
                 "deepagents": True,
             },
+            # Interim "ask before commands" control for the in-container
+            # coding harnesses, which run next to the user's FABRIC token.
+            # True makes every harness with a permission mechanism (OpenCode,
+            # Pi, Claude Code, Codex, Goose) ask before running a shell
+            # command; read-only tools stay allowed. Missing or malformed
+            # values fail safe to True (see get_harness_command_approval).
+            "harness_command_approval": True,
             "harnesses": {
                 # Supported opt-in for local MCP API self-description tools.
                 # When false, the loomai-harness MCP tool surface must remain
                 # identical to the normal operational surface.
                 "mcp_metatools": False,
+            },
+            # Conversation capture for improving the assistant (app.langfuse_capture).
+            # Off unless the user opts in; metadata-only traces and thumbs
+            # feedback are still sent when Langfuse is configured.
+            "improvement": {
+                "capture_conversations": False,
+                # True once the user answered the onboarding consent prompt
+                # (either way); the prompt stops showing after that.
+                "capture_conversations_answered": False,
+                # ISO-8601 UTC time of the latest choice (either way); "" = never.
+                # Written only through update_onboarding_state, never PUT /api/settings.
+                "capture_conversations_decided_at": "",
+            },
+            # Self-hosted Langfuse. Env LANGFUSE_HOST / _PUBLIC_KEY / _SECRET_KEY win
+            # (the hub injects them); secret_key is masked by the settings API.
+            "langfuse": {
+                "host": "",
+                "public_key": "",
+                "secret_key": "",
             },
             "assistant": {
                 # Deployment-plan feature flags. These are now default-on for
@@ -490,6 +617,11 @@ def get_default_settings() -> dict:
             "token": "",  # bearer from `mrg whoami -t`; preferred when present
             "default_project": "",  # e.g. "fabricsphere"
         },
+        "ui": {
+            # Start the onboarding tour once per browser session until the
+            # user turns it off ("Don't show me this tour again").
+            "show_tour_on_login": True,
+        },
         "services": {
             "jupyter_port": 8889,
             "model_proxy_port": 9199,
@@ -539,7 +671,7 @@ def load_settings() -> dict:
     if should_persist:
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            _atomic_write_json(path, settings)
+            _write_settings_json(path, settings)
         except Exception:
             logger.warning("Failed to persist settings migration/env seeding", exc_info=True)
 
@@ -682,7 +814,12 @@ def save_settings(settings: dict) -> None:
 
     path = get_settings_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    existing_on_disk = _read_settings_json(path)
+    raw_on_disk = _read_settings_json_raw(path)
+    existing_on_disk = (
+        _decrypt_secrets_in_place(copy.deepcopy(raw_on_disk))
+        if isinstance(raw_on_disk, dict)
+        else None
+    )
     existing_settings = (
         _deep_merge(get_default_settings(), existing_on_disk)
         if isinstance(existing_on_disk, dict)
@@ -702,7 +839,7 @@ def save_settings(settings: dict) -> None:
         for var, key in (("SPHERE_PASSWORD", "password"), ("SPHERE_TOKEN", "token")):
             if os.environ.get(var):
                 to_write["sphere"][key] = ""
-    _atomic_write_json(path, to_write)
+    _write_settings_json(path, to_write, raw_existing=raw_on_disk)
 
     _cached_settings = settings
 
@@ -855,6 +992,11 @@ def get_bastion_username() -> str:
     return _get_settings()["fabric"]["bastion_username"]
 
 
+def get_show_project_slices() -> bool:
+    """Whether the slice list includes other members' slices in the project."""
+    return bool(_get_settings().get("fabric", {}).get("show_project_slices", False))
+
+
 def get_avoid_sites() -> List[str]:
     """Return ``fabric.avoid_sites`` (list of site name strings)."""
     return _get_settings()["fabric"]["avoid_sites"]
@@ -910,6 +1052,38 @@ def get_mcp_metatools_enabled() -> bool:
         .get("harnesses", {})
         .get("mcp_metatools", False)
     )
+
+
+_FALSE_STRINGS = frozenset({"false", "0", "no", "off"})
+
+
+def harness_command_approval_from(ai_settings: Any) -> bool:
+    """Interpret ``ai.harness_command_approval`` from an ``ai`` settings dict.
+
+    Fails safe: only an explicit boolean ``False`` (or an unambiguous "off"
+    string) disables approval. A missing key, ``None``, any other malformed
+    value, or a non-dict ``ai`` block all keep approval on.
+    """
+    if not isinstance(ai_settings, dict):
+        return True
+    value = ai_settings.get("harness_command_approval", True)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in _FALSE_STRINGS:
+        return False
+    return True
+
+
+def get_harness_command_approval() -> bool:
+    """Return whether coding harnesses must ask before shell commands.
+
+    Any failure reading settings fails safe to ``True``.
+    """
+    try:
+        return harness_command_approval_from(_get_settings().get("ai"))
+    except Exception:
+        logger.warning("Could not read ai.harness_command_approval; defaulting to True", exc_info=True)
+        return True
 
 
 def set_ai_tools(tools: dict) -> None:
@@ -1552,6 +1726,77 @@ def is_federated_enabled() -> bool:
     """Return whether the Federated Slice view is enabled."""
     views = _get_settings().get("views", {})
     return views.get("federated_enabled", views.get("composite_enabled", False))
+
+
+def get_onboarding_state() -> dict:
+    """Return the onboarding tour and consent-prompt state.
+
+    A user who already opted in to conversation capture counts as having
+    answered the consent prompt.
+    """
+    settings = _get_settings()
+    imp = (settings.get("ai") or {}).get("improvement") or {}
+    ui = settings.get("ui") or {}
+    capture = bool(imp.get("capture_conversations", False))
+    try:
+        from app.langfuse_capture import is_configured as _capture_configured
+        capture_configured = bool(_capture_configured())
+    except Exception:
+        capture_configured = False
+    return {
+        "show_tour_on_login": bool(ui.get("show_tour_on_login", True)),
+        "capture_conversations": capture,
+        "capture_conversations_answered": bool(imp.get("capture_conversations_answered", False)) or capture,
+        "capture_conversations_decided_at": imp.get("capture_conversations_decided_at") or None,
+        # False when this deployment has no conversation collector (Langfuse):
+        # the consent prompt is not shown because there is nothing to consent to.
+        "capture_configured": capture_configured,
+    }
+
+
+#: Consent keys under ``ai.improvement`` that only update_onboarding_state may
+#: write. PUT /api/settings drops them so a stale full-settings form cannot
+#: revert a choice the user made elsewhere (onboarding modal, landing card).
+CONSENT_KEYS = ("capture_conversations", "capture_conversations_answered", "capture_conversations_decided_at")
+
+
+def strip_consent_keys(update: dict) -> dict:
+    """Return *update* without the consent keys (mutates and returns it)."""
+    if not isinstance(update, dict):
+        return update
+    ai = update.get("ai")
+    if isinstance(ai, dict):
+        imp = ai.get("improvement")
+        if isinstance(imp, dict):
+            for key in CONSENT_KEYS:
+                imp.pop(key, None)
+            if not imp:
+                ai.pop("improvement", None)
+        elif "improvement" in ai:
+            ai.pop("improvement", None)
+    return update
+
+
+def update_onboarding_state(
+    show_tour_on_login: bool | None = None,
+    capture_conversations: bool | None = None,
+) -> dict:
+    """Persist onboarding answers without touching any other setting.
+
+    Answering the consent prompt (either way) records it as answered.
+    """
+    update: dict = {}
+    if show_tour_on_login is not None:
+        update["ui"] = {"show_tour_on_login": bool(show_tour_on_login)}
+    if capture_conversations is not None:
+        update["ai"] = {"improvement": {
+            "capture_conversations": bool(capture_conversations),
+            "capture_conversations_answered": True,
+            "capture_conversations_decided_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        }}
+    if update:
+        save_settings(update)
+    return get_onboarding_state()
 
 
 def is_composite_enabled() -> bool:

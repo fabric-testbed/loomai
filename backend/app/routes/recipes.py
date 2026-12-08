@@ -198,6 +198,8 @@ def update_recipe(name: str, body: dict[str, Any]) -> dict[str, Any]:
 async def execute_recipe(name: str, slice_name: str, node_name: str):
     """Upload scripts and execute a recipe on a VM node, streaming SSE progress."""
     slice_name = resolve_slice_name(slice_name)
+    from app.project_slices import ensure_own_slice
+    ensure_own_slice(slice_name)
     _ensure_dir()
     safe = _sanitize_name(name)
     recipe_dir = _find_recipe_dir(name)
@@ -412,8 +414,19 @@ async def execute_recipe(name: str, slice_name: str, node_name: str):
         _emit("done", {"status": status, "results": results})
         queue.put_nowait(None)
 
+    def _run():
+        # Any failure must still end the stream; otherwise the client only
+        # ever sees keepalives.
+        try:
+            _do()
+        except Exception as exc:
+            logger.warning("Recipe %s on %s/%s failed", safe, slice_name, node_name, exc_info=True)
+            _emit("error", {"message": str(exc)})
+            _emit("done", {"status": "error"})
+            queue.put_nowait(None)
+
     async def _stream():
-        task = asyncio.get_event_loop().run_in_executor(None, _do)
+        task = asyncio.get_event_loop().run_in_executor(None, _run)
         while True:
             try:
                 msg = await asyncio.wait_for(queue.get(), timeout=30)

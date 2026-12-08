@@ -45,13 +45,41 @@ data:
   SINGLEUSER_ALLOW_PRIVILEGE_ESCALATION: {{ .Values.singleuser.allowPrivilegeEscalation | quote }}
 
   # Single-user extra environment (serialized as JSON for Hub to parse)
-  SINGLEUSER_EXTRA_ENV: {{ .Values.singleuser.extraEnv | toJson | quote }}
+  {{- $suEnv := merge (dict) .Values.singleuser.extraEnv }}
+  {{- if .Values.observability.enabled }}
+  {{- $_ := set $suEnv "OTEL_EXPORTER_OTLP_ENDPOINT" (printf "http://%s-otel-collector:4318" (include "loomai.fullname" .)) }}
+  {{- $_ := set $suEnv "OTEL_SERVICE_NAME" "loomai-backend" }}
+  {{- $_ := set $suEnv "OTEL_RESOURCE_ATTRIBUTES" (printf "deployment.environment=%s,loomai.version=%s" .Values.observability.environment .Chart.AppVersion) }}
+  {{- $_ := set $suEnv "OTEL_TRACES_SAMPLER" .Values.observability.sampler }}
+  {{- $_ := set $suEnv "OTEL_TRACES_SAMPLER_ARG" .Values.observability.samplerArg }}
+  {{- if .Values.observability.langfuse.enabled }}
+  {{- /* relay mode: pods get only the collector endpoint, never Langfuse keys */}}
+  {{- $_ := set $suEnv "LANGFUSE_OTLP_ENDPOINT" (printf "http://%s-otel-collector:4319/v1/traces" (include "loomai.fullname" .)) }}
+  {{- end }}
+  {{- end }}
+  SINGLEUSER_EXTRA_ENV: {{ $suEnv | toJson | quote }}
+  {{- if (((.Values.secrets).atRest).enabled) }}
+  {{- /* only the Secret's name and key; the hub adds a secretKeyRef to each user pod */}}
+  SINGLEUSER_SECRET_KEY_SECRET: {{ required "secrets.atRest.existingSecret is required when secrets.atRest.enabled" .Values.secrets.atRest.existingSecret | quote }}
+  SINGLEUSER_SECRET_KEY_SECRET_KEY: {{ .Values.secrets.atRest.key | default "LOOMAI_SECRET_KEY" | quote }}
+  {{- end }}
 
   # Idle culler
   CULL_ENABLED: {{ .Values.cull.enabled | quote }}
   CULL_TIMEOUT: {{ .Values.cull.timeout | quote }}
   CULL_EVERY: {{ .Values.cull.every | quote }}
   CULL_MAX_AGE: {{ .Values.cull.maxAge | quote }}
+  CULL_MAX_AGE_IDLE_GRACE: {{ .Values.cull.maxAgeIdleGrace | default 900 | quote }}
+  CULL_BUSY_MAX: {{ .Values.cull.busyMax | default 43200 | quote }}
+  CULL_LEGACY_TIMEOUT: {{ .Values.cull.legacyTimeout | default 28800 | quote }}
+
+  # Home volume archive (docs/HOME_ARCHIVE.md)
+  {{- $ha := include "loomai.homeArchive" . | fromYaml }}
+  HOME_ARCHIVE_ENABLED: {{ $ha.enabled | quote }}
+  HOME_ARCHIVE_BUCKET: {{ $ha.bucket | quote }}
+  HOME_ARCHIVE_IMAGE: "{{ $ha.image.name }}:{{ $ha.image.tag }}"
+  HOME_ARCHIVE_SERVICE_ACCOUNT: {{ $ha.serviceAccount.name | quote }}
+  HOME_ARCHIVE_KEY_SECRET: {{ $ha.keySecret | quote }}
 
   # User scheduler (set when scheduling.userScheduler is enabled)
   {{- if .Values.scheduling.userScheduler.enabled }}

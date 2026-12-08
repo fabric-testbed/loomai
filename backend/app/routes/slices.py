@@ -18,6 +18,9 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from app import onboarding_metrics as _onboarding
+from app import telemetry as _telemetry
+from app import project_slices
 from app.fablib_manager import get_fablib
 from app.fablib_executor import run_in_fablib_pool
 from app.fabric_call_manager import get_call_manager
@@ -35,6 +38,17 @@ from app.slice_registry import (
     unregister_slice, get_all_entries, bulk_register, bulk_tag_project,
     TERMINAL_STATES,
 )
+
+def _shared_slice_row(slice_id: str) -> dict[str, Any] | None:
+    """Listing row for a teammate's slice, or None for the user's own.
+
+    A value the registry resolves is always the user's own slice, so a
+    teammate's UUID can never shadow it.
+    """
+    if not slice_id or resolve_slice_id(slice_id):
+        return None
+    return project_slices.shared_info(slice_id)
+
 
 router = APIRouter(tags=["slices"])
 
@@ -60,11 +74,18 @@ def _resolve_slice_name(slice_id: str) -> str:
     The frontend always passes a slice ID. This maps it back to the name
     used internally. Falls back to treating the value as a name for
     backward compatibility.
+
+    A teammate's slice (project slices enabled) is refused with 403: every
+    caller of this resolver works on the user's own, name-keyed slices. The
+    read-only routes (detail, refresh, state, slivers) handle teammates'
+    slices before calling it.
     """
     # Try registry UUID lookup first
     name = resolve_slice_id(slice_id)
     if name:
         return name
+    if project_slices.shared_info(slice_id):
+        project_slices.ensure_writable(slice_id)
     # Check if it matches a draft in memory (drafts also use UUIDs). Snapshot
     # the keys because persistent draft restore can add entries concurrently.
     with _draft_lock:
@@ -792,10 +813,12 @@ def _apply_lease_renewal(
     other request makes the same ``submit()`` call FABlib's renew would, with
     the requested hours intact.
     """
-    if days is not None:
-        slice_obj.renew(days=days)
-        return
-    slice_obj.submit(lease_in_hours=hours, post_boot_config=False, wait=False)
+    _sid = str(slice_obj.get_slice_id()) if hasattr(slice_obj, "get_slice_id") else None
+    with _telemetry.fablib_span("renew", _sid):
+        if days is not None:
+            slice_obj.renew(days=days)
+            return
+        slice_obj.submit(lease_in_hours=hours, post_boot_config=False, wait=False)
 
 
 def _raise_lease_over_policy(
@@ -870,17 +893,92 @@ def _persist_draft(name: str, slice_obj: Any) -> None:
         logger.warning("Could not persist draft '%s' to disk", name, exc_info=True)
 
 
-def _delete_persistent_draft(name: str) -> None:
-    """Remove a draft's persistent files from disk."""
+def _delete_persistent_draft(name: str, *, keep_layout: bool = False) -> None:
+    """Remove a draft's persistent files from disk.
+
+    ``keep_layout`` leaves the saved topology layout in place: a draft that
+    was submitted is no longer a draft, but it is still the same slice and
+    the positions the user arranged must survive the submit.
+    """
     try:
         import shutil
         safe = _safe_dir_name(name)
         d = os.path.join(_drafts_dir(), safe)
         if os.path.isdir(d):
-            shutil.rmtree(d)
+            if keep_layout and os.path.isfile(os.path.join(d, _LAYOUT_FILENAME)):
+                for filename in os.listdir(d):
+                    if filename == _LAYOUT_FILENAME:
+                        continue
+                    path = os.path.join(d, filename)
+                    if os.path.isdir(path):
+                        shutil.rmtree(path)
+                    else:
+                        os.remove(path)
+            else:
+                shutil.rmtree(d)
             logger.debug("Deleted persistent draft '%s'", name)
     except Exception:
         logger.warning("Could not delete persistent draft '%s'", name, exc_info=True)
+
+
+# --- Saved topology layout ---------------------------------------------------
+# Node positions the user arranged in the topology graph, so the graph looks
+# the same after navigating away, reloading, or a pod restart. Positions are
+# keyed by logical ids ("node:web", "network:lan"), not graph element ids, so
+# a layout made on a draft still applies after submit gives the slice a UUID.
+# The file sits in the slice's existing my_slices/<name>/ directory.
+
+_LAYOUT_FILENAME = "slice-layout.json"
+_LAYOUT_VERSION = "slice-layout.v1"
+_MAX_LAYOUT_POSITIONS = 2000
+# Deleted or being deleted: nothing to arrange, and the name may be reused.
+_LAYOUT_GONE_STATES = {"Dead", "Closing"}
+
+
+def _layout_path(name: str) -> str:
+    return os.path.join(_drafts_dir(), _safe_dir_name(name), _LAYOUT_FILENAME)
+
+
+def _load_slice_layout(name: str) -> dict[str, Any] | None:
+    path = _layout_path(name)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(data.get("positions"), dict):
+            return data
+    except Exception:
+        logger.warning("Could not read slice layout for '%s'", name, exc_info=True)
+    return None
+
+
+def _save_slice_layout(name: str, layout: dict[str, Any]) -> dict[str, Any]:
+    path = _layout_path(name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    saved = dict(layout)
+    saved.setdefault("version", _LAYOUT_VERSION)
+    saved["slice_name"] = name
+    saved["updated_at"] = datetime.now(timezone.utc).isoformat()
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(saved, f, indent=2, sort_keys=True)
+    os.replace(tmp, path)
+    return saved
+
+
+def _delete_slice_layout(name: str) -> bool:
+    path = _layout_path(name)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+            parent = os.path.dirname(path)
+            if os.path.isdir(parent) and not os.listdir(parent):
+                os.rmdir(parent)
+            return True
+    except Exception:
+        logger.warning("Could not delete slice layout for '%s'", name, exc_info=True)
+    return False
 
 
 def _load_persistent_drafts() -> None:
@@ -929,7 +1027,7 @@ def _load_persistent_drafts() -> None:
         existing_uuid = get_slice_uuid(name)
         if existing_uuid and not existing_uuid.startswith("draft-"):
             logger.info("Skipping persistent draft '%s' — already submitted (uuid=%s), cleaning up", name, existing_uuid)
-            _delete_persistent_draft(name)
+            _delete_persistent_draft(name, keep_layout=True)
             continue
         try:
             import uuid as _uuid_mod
@@ -967,6 +1065,7 @@ def _store_draft(name: str, slice_obj: Any, is_new: bool = True) -> None:
     # Persist new drafts to disk
     if is_new:
         _persist_draft(name, slice_obj)
+        _onboarding.record("first_draft")
 
 
 def _pop_draft(name: str) -> tuple[Any | None, bool]:
@@ -1126,8 +1225,31 @@ def _serialize(slice_obj, dirty: bool = False) -> dict[str, Any]:
         pass  # Chameleon module not available
     graph = build_graph(data)
     result = {**data, "graph": graph}
+    layout = None
+    if name and str(data.get("state") or "") not in _LAYOUT_GONE_STATES:
+        layout = _load_slice_layout(name)
+    if layout:
+        result["layout"] = layout
 
     return result
+
+
+def _serialize_shared(row: dict[str, Any]) -> dict[str, Any]:
+    """Fetch and serialize a teammate's slice without touching local state.
+
+    Skips ``_serialize``: its draft, site-group and IP-hint annotations are
+    keyed by name and could belong to the user's own same-named slice.
+    """
+    fablib = get_fablib()
+    _ensure_project_id(fablib)
+    slice_obj = project_slices.get_shared_slice_obj(fablib, row["id"])
+    data = slice_to_dict(slice_obj)
+    data["id"] = data.get("id") or row["id"]
+    data["dirty"] = False
+    data["owned"] = False
+    data["read_only"] = True
+    data["owner_email"] = row.get("owner_email", "")
+    return {**data, "graph": build_graph(data)}
 
 
 # --- Request models ---
@@ -1226,10 +1348,46 @@ class CreateSliceRequest(BaseModel):
 class SubmitSliceRequest(BaseModel):
     lease_hours: Optional[int] = None
     lease_end: Optional[str] = None
+    # Future start (FABRIC advance reservation) for a new draft: FABRIC holds
+    # the resources and starts the slice at this time for ``lease_hours``.
+    lease_start: Optional[str] = None
     end_date: Optional[str] = None
     wait: bool = False
     wait_for_stableok: Optional[bool] = None
     background: bool = False
+
+
+def _parse_future_lease_start(slice_name: str, body: Optional[SubmitSliceRequest]) -> datetime | None:
+    """Validate ``lease_start`` (advance reservation) for a submit; None if absent."""
+    raw = body.lease_start if body else None
+    if not raw:
+        return None
+    try:
+        start = _parse_lease_datetime(raw)
+    except Exception:
+        start = None
+    if start is None:
+        raise HTTPException(status_code=400, detail=f"Invalid date format: {raw}")
+    if start <= datetime.now(timezone.utc) + timedelta(minutes=1):
+        raise HTTPException(status_code=400, detail="lease_start must be in the future")
+    if body.lease_end or body.end_date:
+        raise HTTPException(
+            status_code=400,
+            detail="With lease_start, give the duration as lease_hours, not an end date",
+        )
+    if not _is_new_draft(slice_name):
+        raise HTTPException(
+            status_code=400,
+            detail="A future start applies only to a new slice, not a modify",
+        )
+    return start
+
+
+class AvailabilityQuery(BaseModel):
+    """Window search for a draft (``check-availability``)."""
+    duration_hours: int = Field(24, ge=1, le=24 * 30)
+    days: int = Field(7, ge=1, le=30)
+    max_results: int = Field(3, ge=1, le=10)
 
 
 def _submit_wait_requested(body: Optional[SubmitSliceRequest]) -> bool:
@@ -1258,6 +1416,8 @@ async def list_slices(max_age: float = Query(30.0, ge=0)) -> list[dict[str, Any]
         max_age=max_age,
         stale_while_revalidate=(max_age > 0),
     )
+    if any(isinstance(row, dict) and row.get("state") == "StableOK" for row in rows):
+        _onboarding.record("first_stableok")
     # The lease cap depends on who is asking (agents only), so annotate copies
     # per request rather than baking one caller's view into the shared cache.
     return [
@@ -1300,6 +1460,16 @@ def _list_slices_sync() -> list[dict[str, Any]]:
     # Filter to current project
     if current_pid:
         dtos = [d for d in dtos if (d.project_id or '') == current_pid]
+    # Other members' slices (read-only). Fetched here so the shared cache
+    # entry reflects the setting; failures never break the user's own list.
+    shared_rows: list[dict[str, Any]] = []
+    if project_slices.is_enabled():
+        try:
+            shared_rows = project_slices.list_shared_sync(
+                mgr, current_pid, {d.slice_id for d in dtos if d.slice_id},
+            )
+        except Exception:
+            logger.warning("Listing project slices failed", exc_info=True)
     # Build summaries directly from DTOs (no topology/sliver fetches)
     # Lease-policy fields are added per request in list_slices(), not here:
     # this result is cached and shared between people and agents.
@@ -1415,7 +1585,7 @@ def _list_slices_sync() -> list[dict[str, Any]]:
                     _draft_is_new.pop(name, None)
                     _draft_project_id.pop(name, None)
                     _draft_lease_hours.pop(name, None)
-                    _delete_persistent_draft(name)
+                    _delete_persistent_draft(name, keep_layout=True)
                     continue
                 # Use draft UUID from registry, or generate one if missing
                 draft_id = reg_uuid or ""
@@ -1435,6 +1605,10 @@ def _list_slices_sync() -> list[dict[str, Any]]:
                     "state": "Submitting",
                     "has_errors": False,
                 })
+    for r in results:
+        r.setdefault("owned", True)
+    # Teammates' slices go last and never touch the name-keyed registry.
+    results.extend(shared_rows)
     return results
 
 
@@ -1532,6 +1706,12 @@ async def get_slice(slice_name: str, max_age: float = Query(0, ge=0)) -> dict[st
     to 0 (always fresh) because this endpoint has write side effects
     (draft storage, registry updates).
     """
+    shared = _shared_slice_row(slice_name)
+    if shared:
+        try:
+            return await run_in_fablib_pool(lambda: _serialize_shared(shared))
+        except Exception as e:
+            raise HTTPException(status_code=404, detail=f"Slice not found: {e}")
     slice_name = _resolve_slice_name(slice_name)
     def _do():
         # A submit is running: the draft is popped and FABRIC may not know
@@ -1573,7 +1753,7 @@ async def get_slice(slice_name: str, max_age: float = Query(0, ge=0)) -> dict[st
             else:
                 # Draft was submitted externally — clean up
                 _pop_draft(slice_name)
-                _delete_persistent_draft(slice_name)
+                _delete_persistent_draft(slice_name, keep_layout=True)
 
         # Submitted slices — always pull fresh from FABRIC by UUID, with
         # name fallback when the registry UUID is stale or incomplete.
@@ -1632,6 +1812,9 @@ async def create_slice(
         import uuid as _uuid_mod
         fablib = get_fablib()
         _ensure_project_id(fablib)
+        # A brand-new slice must not inherit positions left behind by an
+        # earlier slice of the same name (one that expired, for example).
+        _delete_slice_layout(name)
         slice_obj = fablib.new_slice(name=name)
         # Generate a local draft UUID so the frontend can identify this slice
         draft_id = f"draft-{_uuid_mod.uuid4()}"
@@ -1704,6 +1887,7 @@ async def submit_slice(
             requested_lease_end = _cap_lease_end_datetime(_parse_lease_datetime(lease_end_value))
         except Exception:
             raise HTTPException(status_code=400, detail=f"Invalid date format: {lease_end_value}")
+    requested_lease_start = _parse_future_lease_start(slice_name, body)
     # Capture draft metadata before background queuing or popping; pop clears it.
     site_groups = _get_site_groups(slice_name)
     stored_lease_hours = _get_draft_lease_hours(slice_name)
@@ -1785,11 +1969,21 @@ async def submit_slice(
             submit_error = None
             try:
                 submit_kwargs: dict[str, Any] = {"wait": _submit_wait_requested(body)}
-                if lease_hours:
+                if requested_lease_start is not None:
+                    # Advance reservation: the exact window [start, start + hours].
+                    # Nothing to wait for until FABRIC starts it.
+                    hours = lease_hours or 24
+                    submit_kwargs["wait"] = False
+                    submit_kwargs["lease_start_time"] = requested_lease_start
+                    submit_kwargs["lease_end_time"] = requested_lease_start + timedelta(hours=hours)
+                    submit_kwargs["lease_in_hours"] = hours
+                elif lease_hours:
                     submit_kwargs["lease_in_hours"] = lease_hours
                 elif requested_lease_end is not None:
                     submit_kwargs["lease_end_time"] = requested_lease_end
-                draft.submit(**submit_kwargs)
+                with _telemetry.fablib_span("submit") as _fspan:
+                    draft.submit(**submit_kwargs)
+                    _telemetry.set_slice_id(_fspan, draft)
             except Exception as e:
                 submit_error = e
                 logger.warning("Submit: draft.submit() threw for '%s': %s", slice_name, e)
@@ -1800,7 +1994,8 @@ async def submit_slice(
             _capture_uuid_with_retry(draft, slice_name)
 
             if submit_succeeded:
-                _delete_persistent_draft(slice_name)
+                _delete_persistent_draft(slice_name, keep_layout=True)
+                _onboarding.record("first_submit")
                 if submit_error:
                     # submit() threw but the slice exists on FABRIC (we got UUID).
                     # Return what we have — the slice will show as terminal.
@@ -2433,6 +2628,16 @@ async def refresh_slice(slice_name: str) -> dict[str, Any]:
     For new drafts (never submitted, no UUID on FABRIC), just return the
     current draft without hitting FABRIC — there is nothing to refresh.
     """
+    shared = _shared_slice_row(slice_name)
+    if shared:
+        try:
+            return await run_in_fablib_pool(lambda: _serialize_shared(shared))
+        except Exception as e:
+            raise HTTPException(status_code=502, detail={
+                "code": "FABRIC_REFRESH_FAILED",
+                "message": _sanitize_fabric_submit_error(e),
+                "slice_name": shared.get("name", ""),
+            })
     slice_name = _resolve_slice_name(slice_name)
     # Check if this is a new draft with no FABRIC UUID — nothing to refresh
     # from FABRIC. Local draft UUIDs are registry ids, not orchestrator ids.
@@ -2501,6 +2706,9 @@ async def refresh_slice(slice_name: str) -> dict[str, Any]:
 @router.get("/slices/{slice_name}/state")
 async def get_slice_state(slice_name: str) -> dict[str, Any]:
     """Return only slice state (lightweight, for polling)."""
+    shared = _shared_slice_row(slice_name)
+    if shared:
+        return {k: shared.get(k) for k in ("name", "id", "state", "has_errors")}
     slice_name = _resolve_slice_name(slice_name)
     uuid = get_slice_uuid(slice_name)
     entry = get_all_entries(include_archived=True).get(slice_name)
@@ -2524,6 +2732,13 @@ async def get_sliver_states(
     build, and component enumeration.  Returns only the fields needed to
     update node colors in the topology/table view during provisioning.
     """
+    shared = _shared_slice_row(slice_name)
+    if shared:
+        return await get_call_manager().get(
+            f"shared-slice:{shared['id']}:slivers",
+            fetcher=lambda: _fetch_sliver_states(shared["name"], shared_id=shared["id"]),
+            max_age=max_age,
+        )
     slice_name = _resolve_slice_name(slice_name)
 
     # New drafts have no FABRIC slivers. _is_new_draft() defaults true for
@@ -2539,25 +2754,33 @@ async def get_sliver_states(
     )
 
 
-def _fetch_sliver_states(slice_name: str) -> dict[str, Any]:
-    """Sync fetcher: extract per-node sliver states from a FABlib slice."""
+def _fetch_sliver_states(slice_name: str, shared_id: str = "") -> dict[str, Any]:
+    """Sync fetcher: extract per-node sliver states from a FABlib slice.
+
+    ``shared_id`` selects a teammate's slice by UUID; the registry is then
+    neither read nor updated.
+    """
     fablib = get_fablib()
     _ensure_project_id(fablib)
-    uuid = get_slice_uuid(slice_name) or ""
+    uuid = shared_id or get_slice_uuid(slice_name) or ""
     try:
-        slice_obj = (
-            fablib.get_slice(slice_id=uuid) if uuid
-            else fablib.get_slice(name=slice_name)
-        )
+        if shared_id:
+            slice_obj = project_slices.get_shared_slice_obj(fablib, shared_id)
+        else:
+            slice_obj = (
+                fablib.get_slice(slice_id=uuid) if uuid
+                else fablib.get_slice(name=slice_name)
+            )
     except Exception as e:
         raise HTTPException(status_code=404, detail=f"Slice not found: {e}")
 
     state = str(slice_obj.get_state())
-    try:
-        sid = str(slice_obj.get_slice_id()) if slice_obj.get_slice_id() else uuid
-        update_slice_state(slice_name, state, uuid=sid or uuid, has_errors=check_has_errors(slice_obj))
-    except Exception:
-        logger.debug("Failed to update registry from sliver poll for '%s'", slice_name, exc_info=True)
+    if not shared_id:
+        try:
+            sid = str(slice_obj.get_slice_id()) if slice_obj.get_slice_id() else uuid
+            update_slice_state(slice_name, state, uuid=sid or uuid, has_errors=check_has_errors(slice_obj))
+        except Exception:
+            logger.debug("Failed to update registry from sliver poll for '%s'", slice_name, exc_info=True)
     nodes: list[dict[str, Any]] = []
     for node in slice_obj.get_nodes():
         try:
@@ -2671,12 +2894,17 @@ async def resolve_sites_endpoint(slice_name: str, body: ResolveSitesRequest = Re
 
 
 @router.post("/slices/{slice_name}/check-availability")
-async def check_slice_availability(slice_name: str) -> dict[str, Any]:
+async def check_slice_availability(
+    slice_name: str, body: Optional[AvailabilityQuery] = None,
+) -> dict[str, Any]:
     """Check resource availability for all nodes in a draft slice.
 
-    Uses FABlib's ``find_resource_slot(slice=draft)`` to determine whether
-    the current topology can be satisfied now or within the next 7 days.
+    Uses FABlib's ``find_resource_slot(slice=draft)`` to find windows of
+    ``duration_hours`` in the next ``days`` (defaults: 24 h in 7 days) where
+    the whole topology fits. A window can be reserved by submitting with
+    ``lease_start`` and ``lease_hours``.
     """
+    query = body or AvailabilityQuery()
     slice_name = _resolve_slice_name(slice_name)
     draft = _get_draft(slice_name)
     if draft is None:
@@ -2710,14 +2938,14 @@ async def check_slice_availability(slice_name: str) -> dict[str, Any]:
         fablib = get_fablib()
         _ensure_project_id(fablib)
         now = datetime.now(timezone.utc)
-        search_end = now + timedelta(days=7)
+        search_end = now + timedelta(days=query.days)
 
         result = fablib.find_resource_slot(
             start=now,
             end=search_end,
-            duration=24,
+            duration=query.duration_hours,
             slice=draft,
-            max_results=3,
+            max_results=query.max_results,
         )
         return result
 
@@ -2748,13 +2976,15 @@ async def check_slice_availability(slice_name: str) -> dict[str, Any]:
     elif slots:
         message = f"Earliest availability: {slots[0].get('start', 'unknown')}"
     else:
-        message = "No availability found in the next 7 days"
+        message = f"No availability found in the next {query.days} days"
 
     return {
         "feasible_now": feasible_now,
         "next_slot": slots[0] if slots else None,
         "slots": slots,
         "node_requirements": node_requirements,
+        "duration_hours": query.duration_hours,
+        "days": query.days,
         "message": message,
     }
 
@@ -2785,8 +3015,11 @@ async def delete_slice(slice_name: str) -> dict[str, str]:
     # Delete the actual slice from FABRIC
     def _do():
         slice_obj = _resolve_fabric_slice_obj(slice_name)
-        slice_obj.delete()
+        _sid = str(slice_obj.get_slice_id()) if hasattr(slice_obj, "get_slice_id") else None
+        with _telemetry.fablib_span("delete", _sid):
+            slice_obj.delete()
         update_slice_state(slice_name, "Dead")
+        _delete_slice_layout(slice_name)
         return {"status": "deleted", "name": slice_name}
     try:
         return await run_in_fablib_pool(_do)
@@ -4099,6 +4332,64 @@ async def apply_ip_hints(slice_name: str, net_name: str) -> dict[str, Any]:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# --- Saved topology layout ---
+
+class SliceLayoutPosition(BaseModel):
+    x: float
+    y: float
+
+
+class SliceTopologyLayout(BaseModel):
+    version: str = _LAYOUT_VERSION
+    generated_by: Optional[str] = None
+    positions: Dict[str, SliceLayoutPosition] = Field(default_factory=dict)
+    viewport: Optional[Dict[str, Any]] = None
+
+
+@router.get("/slices/{slice_name}/layout")
+async def get_slice_layout(slice_name: str) -> dict[str, Any]:
+    """Return the saved topology layout for a slice (``null`` if none)."""
+    slice_name = _resolve_slice_name(slice_name)
+    return {"layout": _load_slice_layout(slice_name)}
+
+
+@router.put("/slices/{slice_name}/layout")
+async def save_slice_layout(slice_name: str, layout: SliceTopologyLayout) -> dict[str, Any]:
+    """Save the node positions of a slice's topology graph.
+
+    Display-only state: it never touches the FABRIC topology and does not
+    mark the slice as having unsubmitted edits.
+    """
+    slice_name = _resolve_slice_name(slice_name)
+    # Only for a slice LoomAI knows. A save that arrives after the slice was
+    # deleted (the browser saves a moment after a drag) must not leave a
+    # layout behind for the next slice that reuses the name.
+    entry = get_all_entries(include_archived=True).get(slice_name) or {}
+    gone = str(entry.get("state") or "") in _LAYOUT_GONE_STATES
+    if gone or (not _is_draft(slice_name) and not entry.get("uuid")):
+        # A deleted submitted slice stays in the registry as Dead, so "known"
+        # is not enough: it must also still be alive.
+        raise HTTPException(status_code=404, detail={
+            "code": "SLICE_NOT_FOUND",
+            "message": f"No live slice named '{slice_name}' to save a layout for.",
+        })
+    if len(layout.positions) > _MAX_LAYOUT_POSITIONS:
+        raise HTTPException(status_code=413, detail="Too many layout positions")
+    for pos in layout.positions.values():
+        if not (math.isfinite(pos.x) and math.isfinite(pos.y)):
+            raise HTTPException(status_code=400, detail="Layout positions must be finite numbers")
+    saved = _save_slice_layout(slice_name, (layout.model_dump(exclude_none=True) if hasattr(layout, "model_dump")
+                                            else layout.dict(exclude_none=True)))
+    return {"layout": saved}
+
+
+@router.delete("/slices/{slice_name}/layout")
+async def delete_slice_layout(slice_name: str) -> dict[str, Any]:
+    """Forget the saved topology layout (the graph goes back to auto layout)."""
+    slice_name = _resolve_slice_name(slice_name)
+    return {"deleted": _delete_slice_layout(slice_name)}
 
 
 # --- L3 Config for FABNet networks ---

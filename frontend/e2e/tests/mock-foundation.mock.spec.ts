@@ -13,7 +13,7 @@ test.describe('mocked API foundation', () => {
     await mockAllApis(page);
     await page.goto('/');
 
-    await expect(page.getByRole('button', { name: /View FABRIC/ })).toBeVisible();
+    await expect(page.getByTestId('titlebar-tab-infrastructure')).toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('button', { name: 'Slices', exact: true })).toBeVisible();
     await expect(page.getByRole('row', { name: /mock-fabric/ })).toBeVisible();
   });

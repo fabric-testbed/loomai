@@ -1,5 +1,6 @@
 'use client';
 import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { assetUrl } from '../utils/assetUrl';
 import type { TourStep } from '../data/tourSteps';
 import '../styles/guided-tour.css';
 
@@ -17,6 +18,8 @@ export interface GuidedTourProps {
   currentView: string;
   /** Context values for completion checks — keys match TourStep.completionCheck */
   tourContext: Record<string, boolean>;
+  /** Onboarding tour only: the "Don't show me this tour again" checkbox. */
+  dontShowAgain?: { checked: boolean; onChange: (checked: boolean) => void };
 }
 
 interface Rect {
@@ -41,6 +44,7 @@ export default function GuidedTour({
   onSwitchView,
   currentView,
   tourContext,
+  dontShowAgain,
 }: GuidedTourProps) {
   const [targetRect, setTargetRect] = useState<Rect | null>(null);
   const [centered, setCentered] = useState(false);
@@ -277,7 +281,7 @@ export default function GuidedTour({
         {currentStep.imageUrl && (
           <img
             className="tour-tooltip-image"
-            src={currentStep.imageUrl}
+            src={assetUrl(currentStep.imageUrl)}
             alt={currentStep.imageAlt || currentStep.title}
           />
         )}
@@ -293,6 +297,17 @@ export default function GuidedTour({
                 : (currentStep.pendingLabel || 'Complete this step or skip')}
             </span>
           </div>
+        )}
+
+        {dontShowAgain && (
+          <label className="tour-dont-show" data-testid="tour-dont-show-again">
+            <input
+              type="checkbox"
+              checked={dontShowAgain.checked}
+              onChange={e => dontShowAgain.onChange(e.target.checked)}
+            />
+            Don&apos;t show me this tour again
+          </label>
         )}
 
         <div className="tour-step-indicator">

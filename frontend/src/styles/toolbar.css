@@ -262,6 +262,12 @@
   min-width: 0;
 }
 
+.slice-combo-owner {
+  font-size: 11px;
+  color: var(--fabric-text-muted);
+}
+
+
 .slice-combo-state {
   font-size: 10px;
   font-weight: 600;

@@ -2,11 +2,12 @@
 import InAppSelect from './InAppSelect';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { getAiModels, getDefaultModel, setDefaultModel as apiSetDefaultModel, refreshAiModels, getChatAgents, streamChat, stopChatStream, getConfig, getModelCapabilities } from '../api/client';
-import type { AIModelCapabilities, ChatAgent } from '../api/client';
+import { getAiModels, getDefaultModel, setDefaultModel as apiSetDefaultModel, refreshAiModels, getChatAgents, streamChat, stopChatStream, getConfig, getModelCapabilities, sendChatFeedback, sendChatGiveUp, getChatCaptureStatus } from '../api/client';
+import type { AIModelCapabilities, ChatAgent, GiveUpTag } from '../api/client';
 import '../styles/ai-chat-panel.css';
 import { assetUrl } from '../utils/assetUrl';
 import { Modal } from './Modal';
+import { ASSISTANT_DRAFT_EVENT, ensureEpisodeForChat, linkTurnToEpisode, takePendingDraft } from '../utils/assistantHandoff';
 
 const VISIBLE_TOOL_COUNT = 3;
 
@@ -22,6 +23,60 @@ interface ChatMessage {
   role: 'user' | 'assistant' | 'tool-activity';
   content: string;
   toolCalls?: ToolCall[];
+  /** Client-generated id of an assistant message: the key its rating is stored under. */
+  id?: string;
+  /** Langfuse trace id for this turn, sent by the backend when capture is configured. */
+  traceId?: string;
+  /** The user's current thumbs rating for this turn (absent = not rated / cleared). */
+  feedback?: 1 | -1;
+  /** Model and agent that produced this reply (the pickers may change later). */
+  model?: string;
+  agent?: string;
+}
+
+/** A stopped or failed turn the user may tag (wrong direction / too slow / error / other). */
+export interface GiveUpState {
+  reason: 'stop' | 'error';
+  requestId: string;
+  model: string;
+  agent: string;
+  conversationId?: string;
+}
+
+export const GIVE_UP_TAGS: Array<{ tag: GiveUpTag; label: string }> = [
+  { tag: 'wrong_direction', label: 'Wrong direction' },
+  { tag: 'too_slow', label: 'Too slow' },
+  { tag: 'error', label: 'Error' },
+  { tag: 'other', label: 'Other' },
+];
+
+const RATING_COMMENT_MAX = 4000;
+
+/** Id for a new assistant message; matches the backend's [A-Za-z0-9_-]{8,80}. */
+export function newMessageId(): string {
+  try {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return `m-${crypto.randomUUID()}`;
+  } catch { /* fall through */ }
+  return `m-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/**
+ * Per-message request chains, so quick clicks on the same reply reach the
+ * server in the order they were made (👍 then un-rate must not land as un-rate
+ * then 👍). Module-level because a rating outlives one mount of the panel.
+ */
+const ratingQueue = new Map<string, Promise<unknown>>();
+/** Bumped per click; a failure reverts only if no later click superseded it. */
+const ratingSeq = new Map<string, number>();
+
+export function enqueueRating<T>(messageId: string, run: () => Promise<T>): Promise<T> {
+  const prev = ratingQueue.get(messageId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(run);
+  ratingQueue.set(messageId, next);
+  void next.catch(() => undefined).finally(() => {
+    if (ratingQueue.get(messageId) === next) ratingQueue.delete(messageId);
+  });
+  return next;
 }
 
 // ---------------------------------------------------------------------------
@@ -45,6 +100,11 @@ interface ChatStore {
   toolLimitReached: boolean;
   /** Epoch ms when the current stream started; null when not streaming */
   streamStartTime: number | null;
+  /** A stopped/failed turn awaiting an optional give-up tag. */
+  giveUp: GiveUpState | null;
+  /** Model/agent of the running stream (for the give-up row). */
+  streamModel: string;
+  streamAgent: string;
 }
 
 const _stores = new Map<string, ChatStore>();
@@ -70,7 +130,7 @@ function getStore(id: string): ChatStore {
       streaming: false, error: '', abortController: null,
       requestId: '', didMutate: false, listener: null,
       pendingSliceRefresh: false, toolLimitReached: false,
-      streamStartTime: null,
+      streamStartTime: null, giveUp: null, streamModel: '', streamAgent: '',
     };
     _stores.set(id, s);
   }
@@ -80,7 +140,16 @@ function getStore(id: string): ChatStore {
 function _persistMessages(id: string, messages: ChatMessage[]) {
   try {
     // Keep last 50 messages to avoid bloating localStorage
-    const toSave = messages.slice(-50).map(m => ({ role: m.role, content: m.content }));
+    const toSave = messages.slice(-50).map(m => {
+      const out: ChatMessage = { role: m.role, content: m.content };
+      // Keep what the rating needs so thumbs survive a reload.
+      if (m.id) out.id = m.id;
+      if (m.traceId) out.traceId = m.traceId;
+      if (m.feedback) out.feedback = m.feedback;
+      if (m.model) out.model = m.model;
+      if (m.agent) out.agent = m.agent;
+      return out;
+    });
     localStorage.setItem(`loomai-chat-${id}`, JSON.stringify(toSave));
   } catch { /* storage full or unavailable */ }
 }
@@ -169,9 +238,12 @@ async function runModuleStream(
   store.didMutate = false;
   store.pendingSliceRefresh = false;
   store.streamStartTime = Date.now();
+  store.giveUp = null;
+  store.streamModel = model;
+  store.streamAgent = agent;
 
   // Add empty assistant message to stream into
-  store.messages = [...store.messages, { role: 'assistant' as const, content: '', toolCalls: [] }];
+  store.messages = [...store.messages, { role: 'assistant' as const, content: '', toolCalls: [], id: newMessageId(), model, agent }];
   store.listener?.();
 
   let currentToolCalls: ToolCall[] = [];
@@ -186,12 +258,27 @@ async function runModuleStream(
     })) {
       if (chunk.error) {
         store.error = chunk.error;
+        store.giveUp = { reason: 'error', requestId: reqId, model, agent, conversationId: storeId };
         const last = store.messages[store.messages.length - 1];
         if (last?.role === 'assistant' && !last.content && (!last.toolCalls || last.toolCalls.length === 0)) {
           store.messages = store.messages.slice(0, -1);
         }
         store.listener?.();
         break;
+      }
+
+      // Langfuse trace id for this turn (enables thumbs feedback)
+      if ((chunk as any).capture) {
+        const traceId = (chunk as any).capture.trace_id as string | undefined;
+        const msgs = [...store.messages];
+        const last = msgs[msgs.length - 1];
+        if (traceId && last?.role === 'assistant') {
+          msgs[msgs.length - 1] = { ...last, traceId };
+          store.messages = msgs;
+          store.listener?.();
+        }
+        linkTurnToEpisode(traceId);
+        continue;
       }
 
       // Tool call notification
@@ -278,6 +365,7 @@ async function runModuleStream(
   } catch (e: any) {
     if (e.name !== 'AbortError') {
       store.error = e.message || 'Stream failed';
+      store.giveUp = { reason: 'error', requestId: reqId, model, agent, conversationId: storeId };
       const last = store.messages[store.messages.length - 1];
       if (last?.role === 'assistant' && !last.content && (!last.toolCalls || last.toolCalls.length === 0)) {
         store.messages = store.messages.slice(0, -1);
@@ -295,8 +383,11 @@ async function runModuleStream(
   }
 }
 
-function stopModuleStream(storeId: string) {
+function stopModuleStream(storeId: string, userStopped = false) {
   const store = getStore(storeId);
+  if (userStopped && store.streaming && store.requestId) {
+    store.giveUp = { reason: 'stop', requestId: store.requestId, model: store.streamModel, agent: store.streamAgent, conversationId: storeId };
+  }
   if (store.abortController) store.abortController.abort();
   if (store.requestId) stopChatStream(store.requestId).catch(() => {});
   store.streaming = false;
@@ -310,7 +401,31 @@ function clearModuleChat(storeId: string) {
   if (store.streaming) stopModuleStream(storeId);
   store.messages = [];
   store.error = '';
+  store.giveUp = null;
   store.listener?.();
+}
+
+// ---------------------------------------------------------------------------
+// GiveUpRow — one inline, skippable question under a stopped or failed turn
+// ---------------------------------------------------------------------------
+
+export function GiveUpRow({ reason, onPick, onClose }: {
+  reason: 'stop' | 'error';
+  onPick: (tag: GiveUpTag) => void;
+  onClose: () => void;
+}) {
+  const question = reason === 'stop' ? 'Why did you stop it?' : 'What went wrong?';
+  return (
+    <div className="ai-chat-giveup" role="group" aria-label={question} data-testid="ai-chat-giveup">
+      <span className="ai-chat-giveup-question">{question}</span>
+      {GIVE_UP_TAGS.map(t => (
+        <button key={t.tag} type="button" className="ai-chat-giveup-tag" onClick={() => onPick(t.tag)} data-testid={`ai-chat-giveup-${t.tag}`}>
+          {t.label}
+        </button>
+      ))}
+      <button type="button" className="ai-chat-giveup-close" aria-label="Hide this question" title="Hide" onClick={onClose}>{'\u2715'}</button>
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -403,6 +518,8 @@ interface AIChatPanelProps {
   persistId?: string;
   /** Show a pop-out button in the header */
   showPopout?: boolean;
+  /** Receive prefilled drafts handed over by other views (the sidebar panel only). */
+  acceptDrafts?: boolean;
 }
 
 type ModelInfo = {
@@ -455,7 +572,7 @@ function toModelInfo(m: any): ModelInfo {
   };
 }
 
-export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, panelIcon, sliceContext, onSliceChanged, fullScreen, persistId, showPopout }: AIChatPanelProps) {
+export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, panelIcon, sliceContext, onSliceChanged, fullScreen, persistId, showPopout, acceptDrafts }: AIChatPanelProps) {
   // Force-update trigger for store-driven re-renders
   const [, bump] = useState(0);
 
@@ -493,6 +610,15 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
   const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
   const [localStreaming, setLocalStreaming] = useState(false);
   const [localError, setLocalError] = useState('');
+  const [localGiveUp, setLocalGiveUp] = useState<GiveUpState | null>(null);
+  /** Assistant message whose optional rating comment box is open. */
+  const [commentFor, setCommentFor] = useState<string | null>(null);
+  const [commentText, setCommentText] = useState('');
+  /** Messages whose comment was just sent (brief confirmation). */
+  const [commentSent, setCommentSent] = useState<Record<string, boolean>>({});
+  /** A rating save failed: the thumb was put back; say so briefly. */
+  const [ratingFailed, setRatingFailed] = useState<string | null>(null);
+  const [captureStatus, setCaptureStatus] = useState<{ configured: boolean; optIn: boolean }>({ configured: false, optIn: false });
   const localAbortRef = useRef<AbortController | null>(null);
   const localReqIdRef = useRef('');
   const localDidMutateRef = useRef(false);
@@ -530,6 +656,21 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
   const streaming = store ? store.streaming : localStreaming;
   const error = store ? store.error : localError;
   const toolLimitReached = store ? store.toolLimitReached : false;
+  const giveUp = store ? store.giveUp : localGiveUp;
+
+  useEffect(() => {
+    try {
+      getChatCaptureStatus()
+        .then(st => setCaptureStatus({ configured: !!st?.configured, optIn: !!(st?.configured && st?.capture_conversations) }))
+        .catch(() => { /* default: not configured */ });
+    } catch { /* api unavailable */ }
+  }, []);
+
+  useEffect(() => {
+    if (!ratingFailed) return;
+    const t = setTimeout(() => setRatingFailed(null), 4000);
+    return () => clearTimeout(t);
+  }, [ratingFailed]);
 
   // Live-updating elapsed time for the progress strip — ticks every 1s while
   // streaming so users can see how long a long tool-calling session has been
@@ -553,6 +694,22 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
     store.listener = () => bump(n => n + 1);
     return () => { if (store.listener) store.listener = null; };
   }, [store]);
+
+  // Prefilled drafts from elsewhere in the UI (e.g. "Explain this failure").
+  // The draft lands in the input box unsent so the user can edit it first.
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (!acceptDrafts) return;
+    const apply = () => {
+      const draft = takePendingDraft();
+      if (!draft) return;
+      setInput(draft.text);
+      setTimeout(() => inputRef.current?.focus(), 0);
+    };
+    apply();
+    window.addEventListener(ASSISTANT_DRAFT_EVENT, apply);
+    return () => window.removeEventListener(ASSISTANT_DRAFT_EVENT, apply);
+  }, [acceptDrafts]);
 
   // Sync model/agent selection back to store
   useEffect(() => {
@@ -669,6 +826,9 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
     const text = input.trim();
     if (!text || streaming) return;
     setInput('');
+    if (store) store.giveUp = null; else setLocalGiveUp(null);
+    // Failure episodes ("Did the assistant help?"): link this turn to one.
+    ensureEpisodeForChat(sliceContext);
 
     // Save to command history (persist to localStorage)
     const history = historyRef.current;
@@ -706,7 +866,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
       const controller = new AbortController();
       localAbortRef.current = controller;
 
-      setLocalMessages(prev => [...prev, { role: 'assistant', content: '', toolCalls: [] }]);
+      setLocalMessages(prev => [...prev, { role: 'assistant', content: '', toolCalls: [], id: newMessageId(), model: selectedModel, agent: selectedAgent }]);
       let currentToolCalls: ToolCall[] = [];
 
       try {
@@ -722,12 +882,25 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
         })) {
           if (chunk.error) {
             setLocalError(chunk.error);
+            setLocalGiveUp({ reason: 'error', requestId: reqId, model: selectedModel, agent: selectedAgent });
             setLocalMessages(prev => {
               const last = prev[prev.length - 1];
               if (last?.role === 'assistant' && !last.content && (!last.toolCalls || last.toolCalls.length === 0)) return prev.slice(0, -1);
               return prev;
             });
             break;
+          }
+          if ((chunk as any).capture) {
+            const traceId = (chunk as any).capture.trace_id as string | undefined;
+            linkTurnToEpisode(traceId);
+            if (traceId) {
+              setLocalMessages(prev => {
+                const u = [...prev]; const l = u[u.length - 1];
+                if (l?.role === 'assistant') u[u.length - 1] = { ...l, traceId };
+                return u;
+              });
+            }
+            continue;
           }
           if ((chunk as any).tool_call) {
             const tc = (chunk as any).tool_call;
@@ -762,6 +935,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
       } catch (e: any) {
         if (e.name !== 'AbortError') {
           setLocalError(e.message || 'Stream failed');
+          setLocalGiveUp({ reason: 'error', requestId: reqId, model: selectedModel, agent: selectedAgent });
           setLocalMessages(prev => {
             const last = prev[prev.length - 1];
             if (last?.role === 'assistant' && !last.content && (!last.toolCalls || last.toolCalls.length === 0)) return prev.slice(0, -1);
@@ -780,13 +954,30 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
 
   const handleStop = useCallback(() => {
     if (store && storeKey) {
-      stopModuleStream(storeKey);
+      stopModuleStream(storeKey, true);
     } else {
+      if (localReqIdRef.current) {
+        setLocalGiveUp({ reason: 'stop', requestId: localReqIdRef.current, model: selectedModel, agent: selectedAgent });
+      }
       if (localAbortRef.current) localAbortRef.current.abort();
       if (localReqIdRef.current) stopChatStream(localReqIdRef.current).catch(() => {});
       setLocalStreaming(false);
     }
-  }, [store, storeKey]);
+  }, [store, storeKey, selectedModel, selectedAgent]);
+
+  const closeGiveUp = useCallback(() => {
+    if (store) { store.giveUp = null; store.listener?.(); } else setLocalGiveUp(null);
+  }, [store]);
+
+  const pickGiveUp = useCallback((tag: GiveUpTag) => {
+    const current = store ? store.giveUp : localGiveUp;
+    if (!current) return;
+    sendChatGiveUp({
+      tag, reason: current.reason, requestId: current.requestId, model: current.model,
+      agent: current.agent, conversationId: current.conversationId,
+    }).catch(() => { /* feedback is best effort */ });
+    closeGiveUp();
+  }, [store, localGiveUp, closeGiveUp]);
 
   const handleClear = useCallback(() => {
     if (store && storeKey) {
@@ -795,6 +986,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
       if (localStreaming) handleStop();
       setLocalMessages([]);
       setLocalError('');
+      setLocalGiveUp(null);
     }
   }, [store, storeKey, localStreaming, handleStop]);
 
@@ -828,6 +1020,56 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
     el.style.height = 'auto';
     el.style.height = Math.min(el.scrollHeight, 120) + 'px';
   }, []);
+
+  /** Patch one message by id in whichever list this panel uses. */
+  const patchMessage = useCallback((id: string, patch: Partial<ChatMessage>) => {
+    const apply = (list: ChatMessage[]) => list.map(m => (m.id === id ? { ...m, ...patch } : m));
+    if (store) {
+      store.messages = apply(store.messages);
+      if (storeKey) _persistMessages(storeKey, store.messages);
+      store.listener?.();
+    } else {
+      setLocalMessages(prev => apply(prev));
+    }
+  }, [store, storeKey]);
+
+  /** 👍/👎 on one finished reply. Clicking the lit thumb again clears the rating.
+   *  Optimistic; requests for one message are serialized; a failed save puts
+   *  back what was shown before the click, unless a later click superseded it. */
+  const rateMessage = useCallback((msg: ChatMessage, value: 1 | -1) => {
+    if (!msg.id) return;
+    const id = msg.id;
+    const before = msg.feedback ?? 0;
+    const next: 1 | -1 | 0 = before === value ? 0 : value;
+    const seq = (ratingSeq.get(id) ?? 0) + 1;
+    ratingSeq.set(id, seq);
+    setRatingFailed(null);
+    patchMessage(id, { feedback: next === 0 ? undefined : next });
+    if (next === -1) { setCommentFor(id); setCommentText(''); }
+    else if (commentFor === id) setCommentFor(null);
+    enqueueRating(id, () => sendChatFeedback({
+      messageId: id, value: next, traceId: msg.traceId, model: msg.model, agent: msg.agent,
+      conversationId: storeKey || undefined,
+    })).catch(() => {
+      if (ratingSeq.get(id) !== seq) return;
+      patchMessage(id, { feedback: before === 0 ? undefined : before });
+      setRatingFailed(id);
+    });
+  }, [patchMessage, storeKey, commentFor]);
+
+  const submitComment = useCallback((msg: ChatMessage) => {
+    if (!msg.id || !msg.feedback) return;
+    const id = msg.id;
+    const text = commentText.trim().slice(0, RATING_COMMENT_MAX);
+    setCommentFor(null);
+    setCommentText('');
+    if (!text) return;
+    enqueueRating(id, () => sendChatFeedback({
+      messageId: id, value: msg.feedback as 1 | -1, traceId: msg.traceId, comment: text,
+      model: msg.model, agent: msg.agent, conversationId: storeKey || undefined,
+    })).then(() => setCommentSent(prev => ({ ...prev, [id]: true })))
+      .catch(() => setRatingFailed(id));
+  }, [commentText, storeKey]);
 
   const toggleToolExpanded = useCallback((msgIdx: number, toolIdx: number) => {
     if (store) {
@@ -1025,13 +1267,79 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
                   {streaming && i === messages.length - 1 && !msg.content && msg.toolCalls && msg.toolCalls.length > 0 && !msg.toolCalls[msg.toolCalls.length - 1].result && (
                     <div className="ai-chat-tool-running">Running tool...</div>
                   )}
+                  {streaming && i === messages.length - 1 && !msg.content && (!msg.toolCalls || msg.toolCalls.length === 0) && (
+                    // Before the first token or tool call there was only a small
+                    // blinking cursor, which reads as "nothing is happening".
+                    <div className="ai-chat-tool-running" data-testid="ai-chat-thinking" role="status">
+                      Working on it… {formatElapsed(elapsedMs)}
+                      {elapsedMs >= 30000 ? ' (large requests can take a few minutes; Stop cancels)' : ''}
+                    </div>
+                  )}
                   {streaming && i === messages.length - 1 && (msg.content || (msg.toolCalls && msg.toolCalls.every(tc => tc.result))) && <span className="ai-chat-streaming" />}
+                  {msg.id && !(streaming && i === messages.length - 1) && (msg.content || (msg.toolCalls && msg.toolCalls.length > 0)) && (
+                    <div className="ai-chat-feedback" data-testid="ai-chat-feedback">
+                      <button
+                        type="button"
+                        className={`ai-chat-feedback-btn${msg.feedback === 1 ? ' selected' : ''}`}
+                        aria-label={msg.feedback === 1 ? 'Helpful answer (click to clear)' : 'Helpful answer'}
+                        aria-pressed={msg.feedback === 1}
+                        title={msg.feedback === 1 ? 'Helpful answer (click again to clear)' : 'Helpful answer'}
+                        onClick={() => rateMessage(msg, 1)}
+                        data-testid="ai-chat-feedback-up"
+                      >👍</button>
+                      <button
+                        type="button"
+                        className={`ai-chat-feedback-btn${msg.feedback === -1 ? ' selected' : ''}`}
+                        aria-label={msg.feedback === -1 ? 'Not helpful (click to clear)' : 'Not helpful'}
+                        aria-pressed={msg.feedback === -1}
+                        title={msg.feedback === -1 ? 'Not helpful (click again to clear)' : 'Not helpful: this helps us find gaps in skills and docs'}
+                        onClick={() => rateMessage(msg, -1)}
+                        data-testid="ai-chat-feedback-down"
+                      >👎</button>
+                      {ratingFailed === msg.id && <span className="ai-chat-feedback-thanks" role="status">Couldn&apos;t save that, try again</span>}
+                      {ratingFailed !== msg.id && msg.feedback && commentFor !== msg.id && (
+                        <>
+                          <span className="ai-chat-feedback-thanks">{commentSent[msg.id] ? 'Thanks, comment saved' : 'Thanks for the feedback'}</span>
+                          {!commentSent[msg.id] && (
+                            <button type="button" className="ai-chat-feedback-comment-link" onClick={() => { setCommentFor(msg.id!); setCommentText(''); }} data-testid="ai-chat-feedback-add-comment">
+                              Add a comment
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  )}
+                  {msg.id && commentFor === msg.id && msg.feedback && (
+                    <div className="ai-chat-feedback-comment" data-testid="ai-chat-feedback-comment">
+                      <textarea
+                        value={commentText}
+                        maxLength={RATING_COMMENT_MAX}
+                        onChange={e => setCommentText(e.target.value.slice(0, RATING_COMMENT_MAX))}
+                        placeholder={msg.feedback === -1 ? 'What was wrong? (optional)' : 'What was good? (optional)'}
+                        aria-label="Optional comment on this answer"
+                        rows={2}
+                        data-testid="ai-chat-feedback-comment-input"
+                      />
+                      <div className="ai-chat-feedback-comment-actions">
+                        <button type="button" onClick={() => submitComment(msg)} disabled={!commentText.trim()} data-testid="ai-chat-feedback-comment-send">Send</button>
+                        <button type="button" onClick={() => { setCommentFor(null); setCommentText(''); }}>Skip</button>
+                      </div>
+                      <div className="ai-chat-feedback-comment-note">
+                        {!captureStatus.configured
+                          ? 'Your comment stays in LoomAI.'
+                          : captureStatus.optIn
+                            ? 'Your comment is shared (redacted) with the LoomAI team, as you opted in to conversation sharing.'
+                            : 'Your comment stays in LoomAI. Only the rating is shared with the LoomAI team.'}
+                      </div>
+                    </div>
+                  )}
                 </>
               )}
             </div>
           </div>
         ))}
         {error && <div className="ai-chat-error">{error}</div>}
+        {giveUp && !streaming && <GiveUpRow reason={giveUp.reason} onPick={pickGiveUp} onClose={closeGiveUp} />}
         <div ref={messagesEndRef} />
       </div>
 
@@ -1049,6 +1357,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
 
       <div className="ai-chat-input-area">
         <textarea
+          ref={inputRef}
           className="ai-chat-input"
           value={input}
           onChange={handleInputChange}

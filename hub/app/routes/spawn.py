@@ -97,8 +97,12 @@ async def _do_spawn(username: str, db: AsyncSession) -> str:
     # Get or create server record
     server = await _get_or_create_server(db, user)
     server.state = "pending"
-    server.started_at = datetime.datetime.utcnow()
-    server.last_activity = datetime.datetime.utcnow()
+    # A fresh server has not reported activity yet (see app/culler/policy.py).
+    spawned_at = datetime.datetime.utcnow()
+    server.started_at = spawned_at
+    server.last_activity = spawned_at
+    server.last_busy = None
+    server.activity_reported = False
     await db.commit()
 
     try:
@@ -249,6 +253,31 @@ async def stop_server(
     return {"status": "stopped"}
 
 
+async def _ensure_pvc_with_status(username: str):
+    """Run ensure_user_pvc, yielding ("status", message) for the progress
+    stream while it works (e.g. restoring an archived home), then
+    ("pvc", name). Errors propagate."""
+    status: asyncio.Queue[str] = asyncio.Queue()
+    task = asyncio.create_task(ensure_user_pvc(username, on_status=status.put_nowait))
+    try:
+        while True:
+            get = asyncio.ensure_future(status.get())
+            done, _ = await asyncio.wait({task, get}, return_when=asyncio.FIRST_COMPLETED)
+            if get in done:
+                yield "status", get.result()
+                continue
+            get.cancel()
+            break
+        while not status.empty():
+            yield "status", status.get_nowait()
+        yield "pvc", task.result()
+    finally:
+        if not task.done():
+            # The client went away. A running restore pod is left in place
+            # and adopted by the next spawn.
+            task.cancel()
+
+
 @router.get("/hub/api/users/{username}/server/progress")
 async def spawn_progress(
     username: str,
@@ -293,7 +322,12 @@ async def spawn_progress(
         try:
             # Spawn steps with progress
             yield f"data: {json.dumps({'event': 'progress', 'message': 'Creating storage volume...'})}\n\n"
-            pvc_name = await ensure_user_pvc(username)
+            pvc_name = None
+            async for kind, value in _ensure_pvc_with_status(username):
+                if kind == "status":
+                    yield f"data: {json.dumps({'event': 'progress', 'message': value})}\n\n"
+                else:
+                    pvc_name = value
 
             yield f"data: {json.dumps({'event': 'progress', 'message': 'Preparing credentials...'})}\n\n"
 
@@ -327,8 +361,11 @@ async def spawn_progress(
                 db.add(server)
                 await db.flush()
             server.state = "pending"
-            server.started_at = datetime.datetime.utcnow()
-            server.last_activity = datetime.datetime.utcnow()
+            spawned_at = datetime.datetime.utcnow()
+            server.started_at = spawned_at
+            server.last_activity = spawned_at
+            server.last_busy = None
+            server.activity_reported = False
             await db.commit()
 
             pod_name = await spawn_user_pod(

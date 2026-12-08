@@ -76,22 +76,41 @@ export function chooseChameleonImage(images: any[]): string {
 }
 
 /**
+ * Open a top-level view from the title bar: a tab (Home, FABRIC, Marketplace)
+ * or an entry under the Facilities tab (Chameleon Cloud, SPHERE, Federated
+ * slices). Facility labels match the entry's label, not its hint text.
+ */
+export async function openTitleView(page: Page, label: string | RegExp) {
+  // count() does not wait, so wait for the tabs to render first.
+  await page.locator('[data-help-id="titlebar.tabs"]').waitFor();
+  const tab = page.locator('.title-tabs > button.title-tab', { hasText: label });
+  if (await tab.count()) {
+    await tab.first().click();
+    return;
+  }
+  await page.getByTestId('titlebar-tab-facilities').click();
+  await page.locator('.title-facility-item', {
+    has: page.locator('.title-facility-label', { hasText: label }),
+  }).first().click();
+}
+
+/**
  * Navigate to a specific view (FABRIC, Chameleon, Composite).
  */
 export async function navigateToView(page: Page, view: 'fabric' | 'chameleon' | 'composite') {
-  const viewPill = page.locator('[data-help-id="titlebar.view"]');
-  if (!await viewPill.isVisible({ timeout: 5000 })) return false;
-  await viewPill.click();
-  await page.waitForTimeout(500);
+  const tabs = page.locator('[data-help-id="titlebar.tabs"]');
+  if (!await tabs.isVisible({ timeout: 5000 })) return false;
 
-  const labels: Record<string, RegExp> = {
-    fabric: /FABRIC/i,
-    chameleon: /Chameleon/i,
-    composite: /Composite|Federated/i,
-  };
-  const option = page.locator('.title-pill-option', { hasText: labels[view] });
-  if (!await option.isVisible({ timeout: 3000 })) return false;
-  await option.click();
+  if (view === 'fabric') {
+    await page.getByTestId('titlebar-tab-infrastructure').click();
+  } else {
+    const facilities = page.getByTestId('titlebar-tab-facilities');
+    if (!await facilities.isVisible({ timeout: 3000 })) return false;
+    await facilities.click();
+    const option = page.getByTestId(view === 'chameleon' ? 'titlebar-facility-chameleon' : 'titlebar-facility-slices');
+    if (!await option.isVisible({ timeout: 3000 })) return false;
+    await option.click();
+  }
   await page.waitForTimeout(2000);
   return true;
 }

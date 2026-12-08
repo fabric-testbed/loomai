@@ -1,6 +1,6 @@
 /** API client for the LoomAI backend. */
 
-import type { SliceSummary, SliceData, SiteInfo, SiteDetail, LinkInfo, ComponentModel, ConfigStatus, ProjectsResponse, ValidationResult, SiteMetrics, LinkMetrics, FileEntry, ProvisionRule, BootConfig, BootExecResult, SliceKeySet, VMTemplateSummary, VMTemplateDetail, VMTemplateVariantDetail, HostInfo, ProjectDetails, ToolFile, RecipeSummary, RecipeExecResult, UpdateInfo, IpHint, L3Config, FacilityPortInfo, LoomAISettings, ToolConfigStatus, HarnessConfigStatusResponse, HarnessConfigSyncResponse, HarnessConfigResetResponse, UsersResponse, CalendarData, NextAvailableResult, AlternativeResult, ExperimentVariable, FederatedSlice, FederatedMember, FederatedConnection, FederatedConnectionPlan } from '../types/fabric';
+import type { SliceSummary, SliceData, SliceTopologyLayout, SiteInfo, SiteDetail, LinkInfo, ComponentModel, ConfigStatus, ProjectsResponse, ValidationResult, SiteMetrics, LinkMetrics, FileEntry, ProvisionRule, BootConfig, BootExecResult, SliceKeySet, VMTemplateSummary, VMTemplateDetail, VMTemplateVariantDetail, HostInfo, ProjectDetails, ToolFile, RecipeSummary, RecipeExecResult, UpdateInfo, IpHint, L3Config, FacilityPortInfo, LoomAISettings, ToolConfigStatus, HarnessConfigStatusResponse, HarnessConfigSyncResponse, HarnessConfigResetResponse, UsersResponse, CalendarData, NextAvailableResult, AlternativeResult, ExperimentVariable, FederatedSlice, FederatedMember, FederatedConnection, FederatedConnectionPlan, FailureExplanation } from '../types/fabric';
 
 // When deployed on K8s behind the hub proxy at /user/{username}/,
 // window.__LOOMAI_BASE_PATH is set by an injected env-config.js script.
@@ -184,8 +184,47 @@ export function createSlice(name: string): Promise<SliceData> {
   return fetchJson(`/slices?name=${encodeURIComponent(name)}`, { method: 'POST' });
 }
 
-export function submitSlice(name: string): Promise<SliceData> {
-  return fetchJson(`/slices/${encodeURIComponent(name)}/submit`, { method: 'POST' });
+/**
+ * Submit a draft. ``lease_start`` (ISO, future) makes a FABRIC advance
+ * reservation: FABRIC holds the resources and starts the slice then, for
+ * ``lease_hours`` (default 24).
+ */
+export function submitSlice(name: string, opts?: { lease_start?: string; lease_hours?: number }): Promise<SliceData> {
+  return fetchJson(`/slices/${encodeURIComponent(name)}/submit`, opts
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(opts) }
+    : { method: 'POST' });
+}
+
+/**
+ * Is the backend of this session still there? False when the request fails,
+ * or when something else answers in its place (a hosted session that was shut
+ * down answers with the hub's HTML login page, not JSON).
+ */
+export async function pingBackend(): Promise<boolean> {
+  try {
+    const res = await fetch(`${BASE}/health`, { cache: 'no-store' });
+    if (!res.ok) return false;
+    if (!(res.headers.get('content-type') || '').includes('json')) return false;
+    const body = await res.json();
+    return body?.status === 'ok';
+  } catch {
+    return false;
+  }
+}
+
+// --- Saved topology layout ---
+
+export function saveSliceLayout(
+  sliceId: string, layout: SliceTopologyLayout,
+): Promise<{ layout: SliceTopologyLayout }> {
+  return fetchJson(`/slices/${encodeURIComponent(sliceId)}/layout`, {
+    method: 'PUT',
+    body: JSON.stringify(layout),
+  });
+}
+
+export function deleteSliceLayout(sliceId: string): Promise<{ deleted: boolean }> {
+  return fetchJson(`/slices/${encodeURIComponent(sliceId)}/layout`, { method: 'DELETE' });
 }
 
 export function refreshSlice(name: string): Promise<SliceData> {
@@ -483,6 +522,78 @@ export function autoConfigureNetworks(sliceName: string): Promise<{ configured: 
   return fetchJson(`/slices/${encodeURIComponent(sliceName)}/auto-configure-networks`, { method: 'POST' });
 }
 
+// --- Public IPs on FABNetv4Ext / FABNetv6Ext ---
+
+export interface PublicIpRequestResult {
+  status: string;
+  network: string;
+  family: 'ipv4' | 'ipv6';
+  /** Only the request: the granted addresses are on the slice once it is StableOK. */
+  requested: string[];
+}
+
+export interface PublicIpConfigureResult {
+  status: 'ok' | 'partial' | 'error';
+  network: string;
+  family: 'ipv4' | 'ipv6';
+  subnet: string;
+  gateway: string;
+  public_ips: string[];
+  assignments: Array<{ node: string; interface: string; device: string; ip: string; prefixlen: number; ok: boolean; error: string }>;
+  routes: Array<{ node: string; interface: string; device?: string; destination: string; gateway?: string; ok: boolean; error: string }>;
+  skipped: Array<{ node: string; interface: string; reason: string }>;
+}
+
+export function requestPublicIps(
+  sliceId: string, networkName: string, body: { count?: number; addresses?: string[] },
+): Promise<PublicIpRequestResult> {
+  return fetchJson(`/slices/${encodeURIComponent(sliceId)}/networks/${encodeURIComponent(networkName)}/public-ips`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+export function configurePublicIps(
+  sliceId: string, networkName: string, routes: string[],
+): Promise<PublicIpConfigureResult> {
+  return fetchJson(`/slices/${encodeURIComponent(sliceId)}/networks/${encodeURIComponent(networkName)}/public-ips/configure`, {
+    method: 'POST',
+    body: JSON.stringify({ routes }),
+  });
+}
+
+// --- SSH key access to slice VMs ---
+
+export interface SliverKeyInfo {
+  name: string;
+  type: string;
+  fingerprint: string;
+  description: string;
+  expires_on: string;
+}
+
+export interface SshKeyUpdateResult {
+  status: 'ok' | 'partial' | 'error';
+  operation: 'add' | 'remove';
+  results: Array<{ node: string; ok: boolean; error: string }>;
+}
+
+/** Sliver keys a user registered in the FABRIC portal (your own when email is empty). */
+export function listSliverKeys(email = ''): Promise<{ keys: SliverKeyInfo[] }> {
+  const q = email ? `?email=${encodeURIComponent(email)}` : '';
+  return fetchJson(`/sliver-keys${q}`);
+}
+
+export function updateSliceSshKeys(
+  sliceId: string,
+  body: { nodes?: string[]; sliver_key_name?: string; email?: string; public_key?: string; remove?: boolean },
+): Promise<SshKeyUpdateResult> {
+  return fetchJson(`/slices/${encodeURIComponent(sliceId)}/ssh-keys`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
 // --- Slice export/import ---
 
 export async function exportSlice(name: string): Promise<void> {
@@ -585,7 +696,7 @@ export function listTemplates(): Promise<TemplateSummary[]> {
   return fetchJson('/templates');
 }
 
-export function saveTemplate(data: { name: string; description: string; slice_name: string }): Promise<TemplateSummary> {
+export function saveTemplate(data: { name: string; description: string; slice_name: string }): Promise<TemplateSummary & { dir_name?: string; notebook?: string }> {
   return fetchJson('/templates', {
     method: 'POST',
     body: JSON.stringify(data),
@@ -715,7 +826,7 @@ export function getBackgroundRun(runId: string): Promise<BackgroundRun> {
 export function getBackgroundRunOutput(
   runId: string,
   offset: number = 0,
-): Promise<{ output: string; offset: number; status: string }> {
+): Promise<{ output: string; offset: number; status: string; explanation?: FailureExplanation }> {
   return fetchJson(`/templates/runs/${encodeURIComponent(runId)}/output?offset=${offset}`);
 }
 
@@ -821,13 +932,19 @@ export function resolveSites(sliceName: string, overrides?: Record<string, strin
 export interface SliceAvailabilityResult {
   feasible_now: boolean;
   next_slot: { start: string } | null;
-  slots: Array<{ start: string }>;
+  slots: Array<{ start: string; end?: string }>;
   node_requirements: Array<{ name: string; cores: number; ram: number; disk: number; site?: string; components?: string[] }>;
   message: string;
 }
 
-export function checkSliceAvailability(nameOrId: string): Promise<SliceAvailabilityResult> {
-  return fetchJson(`/slices/${encodeURIComponent(nameOrId)}/check-availability`, { method: 'POST' });
+/** Windows where the whole draft fits: ``duration_hours`` long, within the next ``days`` (defaults 24 h, 7 days). */
+export function checkSliceAvailability(
+  nameOrId: string,
+  query?: { duration_hours?: number; days?: number; max_results?: number },
+): Promise<SliceAvailabilityResult> {
+  return fetchJson(`/slices/${encodeURIComponent(nameOrId)}/check-availability`, query
+    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(query) }
+    : { method: 'POST' });
 }
 
 export function getSiteMetrics(name: string): Promise<SiteMetrics> {
@@ -2431,6 +2548,136 @@ export async function* streamChat(
   }
 }
 
+export interface ChatCaptureStatus { configured: boolean; capture_conversations: boolean }
+
+/** Whether Langfuse is configured, and whether this user opted in to conversation capture. */
+export function getChatCaptureStatus(): Promise<ChatCaptureStatus> {
+  return fetchJson('/ai/chat/capture-status');
+}
+
+export interface ChatFeedbackRequest {
+  /** Client-generated id of the assistant message (local store key). */
+  messageId: string;
+  /** 1 helpful, -1 not helpful, 0 cleared. */
+  value: 1 | -1 | 0;
+  /** Langfuse trace id, when the backend sent one for this turn. */
+  traceId?: string;
+  /** Omit to keep a stored comment; '' clears it. */
+  comment?: string;
+  model?: string;
+  agent?: string;
+  conversationId?: string;
+}
+
+export interface ChatFeedbackResponse {
+  stored: boolean;
+  recorded: boolean;
+  rating: number;
+  previous: number;
+  has_comment: boolean;
+}
+
+/** Rate an assistant reply: stored locally, counted (no text) in telemetry,
+ *  and forwarded to Langfuse when configured. Changeable and clearable. */
+export async function sendChatFeedback(req: ChatFeedbackRequest): Promise<ChatFeedbackResponse> {
+  const body: Record<string, unknown> = { message_id: req.messageId, value: req.value };
+  if (req.traceId) body.trace_id = req.traceId;
+  if (req.comment !== undefined) body.comment = req.comment;
+  if (req.model) body.model = req.model;
+  if (req.agent) body.agent = req.agent;
+  if (req.conversationId) body.conversation_id = req.conversationId;
+  const res = await fetch(`${BASE}/ai/chat/feedback`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiError(res);
+  return res.json();
+}
+
+export type GiveUpTag = 'wrong_direction' | 'too_slow' | 'error' | 'other';
+
+/** Why the user stopped a reply (reason 'stop') or what went wrong (reason 'error'). */
+export async function sendChatGiveUp(req: {
+  tag: GiveUpTag;
+  reason: 'stop' | 'error';
+  requestId?: string;
+  model?: string;
+  agent?: string;
+  conversationId?: string;
+}): Promise<{ stored: boolean; recorded: boolean }> {
+  return fetchJson('/ai/chat/giveup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      tag: req.tag,
+      reason: req.reason,
+      request_id: req.requestId || null,
+      model: req.model || null,
+      agent: req.agent || null,
+      conversation_id: req.conversationId || null,
+    }),
+  });
+}
+
+// --- Failure explanations & "Did the assistant help?" episodes ---
+
+export function explainFailure(text: string, source: FailureExplanation['source'] = 'generic'): Promise<FailureExplanation> {
+  return fetchJson('/failures/explain', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, source }),
+  });
+}
+
+export type FeedbackAnswer = 'fixed' | 'partly' | 'no_help' | 'fixed_myself' | 'did_not_try' | 'dismissed';
+
+export interface FeedbackPrompt {
+  episode_id: string;
+  slice_id: string;
+  slice_name: string;
+  category: string;
+  source: string;
+  ai_turns: number;
+}
+
+export function openFeedbackEpisode(body: {
+  slice_id: string;
+  slice_name?: string;
+  slice_state?: string;
+  category?: string;
+  source?: 'slice' | 'boot_config' | 'weave_run' | 'chat' | 'generic';
+}): Promise<{ episode_id: string; slice_id: string; ai_turns: number }> {
+  return fetchJson('/feedback/episodes', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+}
+
+export function markFeedbackEpisodeAsked(episodeId: string, traceId?: string): Promise<{ episode_id: string; ai_turns: number }> {
+  return fetchJson(`/feedback/episodes/${encodeURIComponent(episodeId)}/asked`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trace_id: traceId || null }),
+  });
+}
+
+/** At most one due question for this browser session (the server applies the
+ *  prompt-fatigue budget: one per session, two dismissals snooze for a week). */
+export function getPendingFeedbackPrompt(session?: string): Promise<{ prompt: FeedbackPrompt | null; prompts_enabled: boolean; snoozed_until?: string | null }> {
+  const qs = session ? `?session=${encodeURIComponent(session)}` : '';
+  return fetchJson(`/feedback/episodes/pending${qs}`);
+}
+
+export function answerFeedbackEpisode(episodeId: string, answer: FeedbackAnswer, comment?: string): Promise<{ episode_id: string; answer: string; already_answered: boolean; recorded: boolean }> {
+  return fetchJson(`/feedback/episodes/${encodeURIComponent(episodeId)}/answer`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ answer, comment: comment || null }),
+  });
+}
+
 export async function uploadToken(file: File): Promise<{ status: string; message: string }> {
   const form = new FormData();
   form.append('file', file);
@@ -3362,6 +3609,43 @@ export function saveSettings(settings: LoomAISettings): Promise<LoomAISettings> 
   return fetchJson('/settings', {
     method: 'PUT',
     body: JSON.stringify(settings),
+  });
+}
+
+/**
+ * Also list other project members' slices (read-only). The settings route
+ * merges partial updates, so only this key is sent.
+ */
+export function setShowProjectSlices(show: boolean): Promise<LoomAISettings> {
+  return fetchJson('/settings', {
+    method: 'PUT',
+    body: JSON.stringify({ fabric: { show_project_slices: show } }),
+  });
+}
+
+/** Onboarding tour preference + "Help Improve LoomAI" consent-prompt state. */
+export interface OnboardingState {
+  show_tour_on_login: boolean;
+  capture_conversations: boolean;
+  /** True once the consent prompt was answered either way (or the user already opted in). */
+  capture_conversations_answered: boolean;
+  /** ISO-8601 UTC time of the latest consent choice, or null if never made. */
+  capture_conversations_decided_at?: string | null;
+  /** False when this deployment has no conversation collector: nothing to consent to. */
+  capture_configured?: boolean;
+}
+
+export function getOnboarding(): Promise<OnboardingState> {
+  return fetchJson('/settings/onboarding');
+}
+
+/** Touches only these keys (no FABlib reset). Sending capture_conversations records an answer. */
+export function updateOnboarding(
+  patch: { show_tour_on_login?: boolean; capture_conversations?: boolean },
+): Promise<OnboardingState> {
+  return fetchJson('/settings/onboarding', {
+    method: 'PUT',
+    body: JSON.stringify(patch),
   });
 }
 

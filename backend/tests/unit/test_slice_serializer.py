@@ -302,6 +302,7 @@ class TestSliceToDict:
             "layer": "L2",
             "subnet": "",
             "gateway": "",
+            "public_ips": [],
             "interfaces": [
                 result["nodes"][0]["interfaces"][0],
                 result["nodes"][1]["interfaces"][0],
@@ -364,3 +365,24 @@ class TestCheckHasErrors:
         s = MockSlice(name="test")
         s._error_messages = [{"notice": ""}]
         assert check_has_errors(s) is False
+
+
+# ---------------------------------------------------------------------------
+# Public IP labels
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("net_type", "labels", "expected"),
+    [
+        ("FABNetv4Ext", SimpleNamespace(ipv4=["203.0.113.10", "203.0.113.11"]),
+         ["203.0.113.10", "203.0.113.11"]),
+        ("FABNetv6Ext", SimpleNamespace(ipv6=["2001:db8::10"]), ["2001:db8::10"]),
+        ("IPv4Ext", SimpleNamespace(ipv4="203.0.113.12"), ["203.0.113.12"]),
+        ("L2Bridge", SimpleNamespace(ipv4=["203.0.113.13"]), []),
+        ("FABNetv4Ext", None, []),
+    ],
+)
+def test_label_public_ips(net_type, labels, expected):
+    from app.slice_serializer import _label_public_ips
+
+    assert _label_public_ips(net_type, labels) == expected
