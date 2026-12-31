@@ -1083,3 +1083,51 @@
     padding: 10px 16px;
   }
 }
+
+/* Model provider API keys (AiKeyCard) */
+.ai-key-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ai-key-status {
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ai-key-ok { color: #008e7a; }
+.ai-key-bad { color: #e25241; }
+.ai-key-unset { color: var(--fabric-text-muted); }
+.ai-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ai-key-row input { flex: 1; min-width: 0; }
+.ai-key-btn { padding: 4px 10px; }
+.ai-key-btn:disabled,
+.ai-key-extra .btn-sm:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.ai-key-extra {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--fabric-text-muted);
+}
+.ai-key-note {
+  font-size: 11px;
+  margin-top: 6px;
+}
+.ai-key-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #5798bc;
+  text-decoration: underline;
+  cursor: pointer;
+  font-size: inherit;
+}

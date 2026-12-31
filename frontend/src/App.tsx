@@ -5433,6 +5433,21 @@ export default function App() {
     setSelectedAiTool(toolId);
     setCurrentView('ai');
   }, []);
+  // Title bar "beside": open a coding agent's terminal as a tab in the side
+  // console panel, next to the slice views, instead of the full-screen AI view.
+  // The terminal reattaches to the same tmux session as the full-screen one.
+  const handleOpenAiToolBeside = useCallback((toolId: string, label: string) => {
+    const tabId = `ai-tool-${toolId}`;
+    setTerminalTabs(prev => (prev.some(t => t.id === tabId) ? prev : [...prev, {
+      id: tabId, label, sliceName: '', nodeName: '', managementIp: '', aiToolId: toolId,
+    }]));
+    setSideConsoleTabs(prev => (prev.includes(tabId) ? prev : [...prev, tabId]));
+    setSettingsOpen(false);
+    setHelpOpen(false);
+    const v = currentViewRef.current;
+    if (!(v === 'slices' || v === 'artifacts' || v === 'infrastructure' || v === 'chameleon' || v === 'sphere')) setCurrentView('slices');
+    setPanelLayout(prev => (prev.console.collapsed ? { ...prev, console: { ...prev.console, collapsed: false } } : prev));
+  }, []);
   // Title bar "Ask LoomAI": toggle the sidebar assistant panel. Opening it
   // mirrors the assistant-draft handoff (close overlays, move to a view with
   // side panels, expand the chat panel); FABRIC is the fallback view because
@@ -5755,6 +5770,12 @@ export default function App() {
                         element_type: 'infra_link',
                         name: `${link.site_a} \u2014 ${link.site_b}`,
                         site_a: link.site_a, site_b: link.site_b,
+                        bandwidth: link.bandwidth !== null && link.bandwidth !== undefined ? String(link.bandwidth) : '',
+                        available_bandwidth: link.available_bandwidth !== null && link.available_bandwidth !== undefined ? String(link.available_bandwidth) : '',
+                        allocated_bandwidth: link.allocated_bandwidth !== null && link.allocated_bandwidth !== undefined ? String(link.allocated_bandwidth) : '',
+                        min_available_bandwidth: link.min_available_bandwidth !== null && link.min_available_bandwidth !== undefined ? String(link.min_available_bandwidth) : '',
+                        layer: link.layer || '',
+                        links_json: JSON.stringify(link.links || []),
                       });
                     }
                   }
@@ -5928,6 +5949,7 @@ export default function App() {
         aiTools={visibleAiTools}
         selectedAiTool={selectedAiTool}
         onLaunchAiTool={handleLaunchAiTool}
+        onOpenAiToolBeside={handleOpenAiToolBeside}
         chameleonEnabled={chameleonEnabled}
         sphereEnabled={sphereEnabled}
         federatedEnabled={federatedEnabled}

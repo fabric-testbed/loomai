@@ -89,6 +89,27 @@ def _isolate_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
 
 
+@pytest.fixture(autouse=True)
+def _record_dir(tmp_path_factory, monkeypatch, request):
+    """Each test writes its audit record (app.recorder) to its own temp directory.
+
+    Without this, a test with no storage directory could not record, and the
+    recorder would refuse every call with effects beyond reading. Tests of
+    the recorder's own path handling opt out with ``@pytest.mark.real_record_dir``.
+    """
+    if request.node.get_closest_marker("real_record_dir"):
+        yield
+        return
+    from app import record_anchor, recorder
+    root = tmp_path_factory.mktemp("record")
+    monkeypatch.setattr(recorder, "record_root", lambda: str(root))
+    recorder.reset_cache()
+    record_anchor.reset()
+    yield
+    recorder.reset_cache()
+    record_anchor.reset()
+
+
 @pytest.fixture()
 def storage_dir(tmp_path):
     """Create an isolated storage directory with minimal FABRIC config.
@@ -257,3 +278,21 @@ def browse_root(storage_dir):
 def mock_sites():
     """Return default mock site data."""
     return default_sites()
+
+
+@pytest.fixture(autouse=True)
+def _harness_reads_local_policy_bundle(monkeypatch):
+    """The harness MCP server asks the backend which tools are declared.
+
+    Unit tests have no backend, so answer from the bundle on disk. Tests of the
+    fetch itself replace this again.
+    """
+    from app import harness_mcp_server, policy
+
+    def _from_disk(_client):
+        return {
+            name: list(declaration.effects)
+            for name, declaration in policy.bundle().tools["harness"].items()
+        }
+
+    monkeypatch.setattr(harness_mcp_server, "_fetch_declared_effects", _from_disk)

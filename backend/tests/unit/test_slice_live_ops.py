@@ -203,6 +203,58 @@ def test_request_public_ips_by_count_without_subnet_is_refused(live_ops, monkeyp
     assert slice_obj.submit_calls == []
 
 
+def _uninstantiated_ext(name="wan", gateway="23.134.233.241", subnet="23.134.233.240/28"):
+    """An Ext network FABRIC provisioned but FABlib never marked instantiated.
+
+    That is a network added by a modify with no post_boot_config afterwards:
+    FABlib returns placeholders for its subnet and gateway and no candidate
+    addresses, while the FIM model holds what FABRIC assigned.
+    """
+    net = LiveNetwork(name=name, net_type="FABNetv4Ext",
+                      subnet=f"{name}.subnet", gateway=f"{name}.gateway")
+    net.get_available_ips = lambda count=256: None
+    net.get_fim = lambda: SimpleNamespace(gateway=SimpleNamespace(gateway=gateway, subnet=subnet))
+    return net
+
+
+def test_request_public_ips_on_network_fablib_has_not_marked_instantiated(live_ops, monkeypatch):
+    route, slices = live_ops
+    net = _uninstantiated_ext()
+    slice_obj = LiveSlice(name="bench", state="StableOK", networks=[net])
+    _install_slice(monkeypatch, slices, slice_obj)
+
+    result = _run(route.request_public_ips("bench", "wan", route.PublicIpRequest(count=2)))
+
+    assert net.public_ip_calls == [{"ipv4": ["23.134.233.242", "23.134.233.243"]}]
+    assert result["status"] == "submitted"
+    assert len(slice_obj.submit_calls) == 1
+
+
+def test_runtime_subnet_and_gateway_fall_back_to_the_fim_model(live_ops):
+    _route, slices = live_ops
+    net = _uninstantiated_ext()
+    assert slices._network_subnet_for_runtime(net) == "23.134.233.240/28"
+    assert slices._network_gateway_for_runtime(net) == "23.134.233.241"
+
+    # A value FABlib knows wins; with nothing in the model the placeholder stays.
+    known = LiveNetwork(name="lan", net_type="FABNetv4", subnet="10.145.2.0/24", gateway="10.145.2.1")
+    known.get_fim = lambda: SimpleNamespace(gateway=SimpleNamespace(gateway="192.0.2.1", subnet="192.0.2.0/24"))
+    assert slices._network_subnet_for_runtime(known) == "10.145.2.0/24"
+    assert slices._network_gateway_for_runtime(known) == "10.145.2.1"
+    draft = LiveNetwork(name="new", net_type="FABNetv4Ext", subnet="new.subnet", gateway="new.gateway")
+    draft.get_fim = lambda: SimpleNamespace(gateway=None)
+    assert slices._network_subnet_for_runtime(draft) == "new.subnet"
+    assert slices._network_gateway_for_runtime(draft) == "new.gateway"
+
+
+def test_subnet_candidates_stop_before_the_broadcast_address(live_ops):
+    route, _slices = live_ops
+    net = _uninstantiated_ext(gateway="203.0.113.1", subnet="203.0.113.0/30")
+    assert route._subnet_candidates(net, 5) == ["203.0.113.2"]
+    v6 = _uninstantiated_ext(gateway="2001:db8::1", subnet="2001:db8::/64")
+    assert route._subnet_candidates(v6, 2) == ["2001:db8::2", "2001:db8::3"]
+
+
 @pytest.mark.parametrize(
     ("net_type", "addresses", "family"),
     [
@@ -317,9 +369,9 @@ def test_configure_assigns_ips_keeps_existing_and_skips_extra_interface(live_ops
     iface1 = _iface("node1-wan-p1", "ens7", "203.0.113.11")
     iface2 = _iface("node2-wan-p1", "ens8")
     iface3 = _iface("node3-wan-p1", "ens9")
-    node1 = LiveNode(name="node1", interfaces=[iface1])
-    node2 = LiveNode(name="node2", interfaces=[iface2])
-    node3 = LiveNode(name="node3", interfaces=[iface3])
+    node1 = LiveNode(name="node1", interfaces=[iface1], execute_stdout="__loomai_backend=nmcli\n__loomai_pbr=0\n")
+    node2 = LiveNode(name="node2", interfaces=[iface2], execute_stdout="__loomai_backend=nmcli\n__loomai_pbr=0\n")
+    node3 = LiveNode(name="node3", interfaces=[iface3], execute_stdout="__loomai_backend=nmcli\n__loomai_pbr=0\n")
     net = LiveNetwork(
         name="wan", net_type="FABNetv4Ext", interfaces=[iface1, iface2, iface3],
         subnet="203.0.113.0/24", gateway="203.0.113.1",
@@ -336,8 +388,12 @@ def test_configure_assigns_ips_keeps_existing_and_skips_extra_interface(live_ops
         ("node1", "203.0.113.11"),
         ("node2", "203.0.113.10"),
     ]
-    assert "ip -4 addr replace 203.0.113.11/24 dev ens7" in node1.commands[0]
-    assert "ip -4 addr replace 203.0.113.10/24 dev ens8" in node2.commands[0]
+    assert "ADDR=203.0.113.11; PREFIX=24" in node1.commands[0]
+    assert "DEV=ens7;" in node1.commands[0]
+    assert "ADDR=203.0.113.10; PREFIX=24" in node2.commands[0]
+    assert "WANT_DEFAULT=0; EXTRA=" in node2.commands[0]
+    assert all(row["ok"] and row["persistent"] for row in result["assignments"])
+    assert result["assignments"][0]["backend"] == "nmcli"
     assert result["skipped"] == [{
         "node": "node3", "interface": "node3-wan-p1", "reason": "no-public-ip-left"
     }]
@@ -360,7 +416,7 @@ def test_configure_rejects_when_no_public_ips_are_granted(live_ops, monkeypatch)
 def test_configure_adds_cidr_route(live_ops, monkeypatch):
     route, slices = live_ops
     iface = _iface("node1-wan-p1", "ens7")
-    node = LiveNode(name="node1", interfaces=[iface])
+    node = LiveNode(name="node1", interfaces=[iface], execute_stdout="__loomai_backend=nmcli\n__loomai_pbr=0\n")
     net = LiveNetwork(
         name="wan", net_type="FABNetv4Ext", interfaces=[iface],
         subnet="203.0.113.0/24", gateway="203.0.113.1", public_ips=["203.0.113.10"],
@@ -372,7 +428,9 @@ def test_configure_adds_cidr_route(live_ops, monkeypatch):
         "bench", "wan", route.PublicIpConfigureRequest(routes=["8.8.8.0/24"])
     ))
 
-    assert "ip -4 route replace 8.8.8.0/24 via 203.0.113.1 dev ens7" in node.commands[1]
+    assert len(node.commands) == 1
+    assert "EXTRA=8.8.8.0/24\n" in node.commands[0]
+    assert "WANT_DEFAULT=0;" in node.commands[0]
     assert result["routes"][0]["ok"] is True
 
 
@@ -394,12 +452,13 @@ def test_configure_rejects_route_with_host_bits(live_ops, monkeypatch):
 
 
 @pytest.mark.parametrize("destination", ["default", "0.0.0.0/0"])
-def test_configure_default_route_is_guarded_and_existing_default_makes_partial(
-    live_ops, monkeypatch, destination
-):
+def test_configure_default_route_reports_policy_routing(live_ops, monkeypatch, destination):
     route, slices = live_ops
     iface = _iface("node1-wan-p1", "ens7")
-    node = LiveNode(name="node1", interfaces=[iface], execute_stdout="__loomai_default_exists via 10.0.0.1")
+    node = LiveNode(
+        name="node1", interfaces=[iface],
+        execute_stdout="__loomai_backend=netplan\n__loomai_pbr=1\n__loomai_table=1500\n",
+    )
     net = LiveNetwork(
         name="wan", net_type="FABNetv4Ext", interfaces=[iface],
         subnet="203.0.113.0/24", gateway="203.0.113.1", public_ips=["203.0.113.10"],
@@ -411,9 +470,35 @@ def test_configure_default_route_is_guarded_and_existing_default_makes_partial(
         "bench", "wan", route.PublicIpConfigureRequest(routes=[destination])
     ))
 
-    assert "ip -4 route show default" in node.commands[1]
-    assert "__loomai_default_exists" in node.commands[1]
-    assert result["routes"][0]["destination"] == "default"
+    assert "WANT_DEFAULT=1;" in node.commands[0]
+    assert result["assignments"][0]["backend"] == "netplan"
+    assert result["assignments"][0]["persistent"] is True
+    entry = result["routes"][0]
+    assert entry["destination"] == "default"
+    assert entry["ok"] is True
+    assert entry["policy_table"] == 1500
+    assert "policy table 1500" in entry["note"]
+    assert "SSH keeps working" in entry["note"]
+    assert result["status"] == "ok"
+
+
+def test_configure_reports_failure_when_nothing_applied(live_ops, monkeypatch):
+    route, slices = live_ops
+    iface = _iface("node1-wan-p1", "ens7")
+    node = LiveNode(name="node1", interfaces=[iface], execute_stdout="__loomai_backend=none\n")
+    net = LiveNetwork(
+        name="wan", net_type="FABNetv4Ext", interfaces=[iface],
+        subnet="203.0.113.0/24", gateway="203.0.113.1", public_ips=["203.0.113.10"],
+    )
+    slice_obj = LiveSlice(name="bench", state="StableOK", nodes=[node], networks=[net])
+    _install_slice(monkeypatch, slices, slice_obj)
+
+    result = _run(route.configure_public_ips(
+        "bench", "wan", route.PublicIpConfigureRequest(routes=["default"])
+    ))
+
+    assert result["assignments"][0]["ok"] is False
+    assert "did not come up" in result["assignments"][0]["error"]
     assert result["routes"][0]["ok"] is False
     assert result["status"] == "partial"
 
@@ -421,7 +506,7 @@ def test_configure_default_route_is_guarded_and_existing_default_makes_partial(
 def test_configure_ipv6_uses_ip_dash_6(live_ops, monkeypatch):
     route, slices = live_ops
     iface = _iface("node1-wan6-p1", "ens7")
-    node = LiveNode(name="node1", interfaces=[iface])
+    node = LiveNode(name="node1", interfaces=[iface], execute_stdout="__loomai_backend=nmcli\n__loomai_pbr=0\n")
     net = LiveNetwork(
         name="wan6", net_type="FABNetv6Ext", interfaces=[iface],
         subnet="2001:db8::/64", gateway="2001:db8::1", public_ips=["2001:db8::10"],
@@ -433,8 +518,9 @@ def test_configure_ipv6_uses_ip_dash_6(live_ops, monkeypatch):
         "bench", "wan6", route.PublicIpConfigureRequest(routes=["2001:4860::/32"])
     ))
 
-    assert "ip -6 addr replace 2001:db8::10/64" in node.commands[0]
-    assert "ip -6 route replace 2001:4860::/32" in node.commands[1]
+    assert "IPF=-6; NMF=ipv6; OTHER=ipv4" in node.commands[0]
+    assert "ADDR=2001:db8::10; PREFIX=64" in node.commands[0]
+    assert "EXTRA=2001:4860::/32\n" in node.commands[0]
 
 
 def test_ssh_pasted_key_is_normalized_and_added_to_all_nodes(live_ops, monkeypatch):
@@ -607,3 +693,4 @@ def test_sliver_keys_filters_bastion_keys(monkeypatch):
     assert [item["comment"] for item in route._sliver_keys()] == [
         "sliver", "legacy-without-type"
     ]
+

@@ -1,6 +1,6 @@
 /** API client for the LoomAI backend. */
 
-import type { SliceSummary, SliceData, SliceTopologyLayout, SiteInfo, SiteDetail, LinkInfo, ComponentModel, ConfigStatus, ProjectsResponse, ValidationResult, SiteMetrics, LinkMetrics, FileEntry, ProvisionRule, BootConfig, BootExecResult, SliceKeySet, VMTemplateSummary, VMTemplateDetail, VMTemplateVariantDetail, HostInfo, ProjectDetails, ToolFile, RecipeSummary, RecipeExecResult, UpdateInfo, IpHint, L3Config, FacilityPortInfo, LoomAISettings, ToolConfigStatus, HarnessConfigStatusResponse, HarnessConfigSyncResponse, HarnessConfigResetResponse, UsersResponse, CalendarData, NextAvailableResult, AlternativeResult, ExperimentVariable, FederatedSlice, FederatedMember, FederatedConnection, FederatedConnectionPlan, FailureExplanation } from '../types/fabric';
+import type { SliceSummary, SliceData, SliceTopologyLayout, SiteInfo, SiteDetail, LinkInfo, BackbonePathsResult, ComponentModel, ConfigStatus, ProjectsResponse, ValidationResult, SiteMetrics, LinkMetrics, FileEntry, ProvisionRule, BootConfig, BootExecResult, SliceKeySet, VMTemplateSummary, VMTemplateDetail, VMTemplateVariantDetail, HostInfo, ProjectDetails, ToolFile, RecipeSummary, RecipeExecResult, UpdateInfo, IpHint, L3Config, FacilityPortInfo, LoomAISettings, ToolConfigStatus, HarnessConfigStatusResponse, HarnessConfigSyncResponse, HarnessConfigResetResponse, UsersResponse, CalendarData, NextAvailableResult, AlternativeResult, ExperimentVariable, FederatedSlice, FederatedMember, FederatedConnection, FederatedConnectionPlan, FailureExplanation } from '../types/fabric';
 
 // When deployed on K8s behind the hub proxy at /user/{username}/,
 // window.__LOOMAI_BASE_PATH is set by an injected env-config.js script.
@@ -434,6 +434,8 @@ export function addNetwork(
     ip_mode?: string;
     interface_ips?: Record<string, string>;
     vlan?: string;
+    bandwidth?: number;
+    route_hops?: string[];
   }
 ): Promise<SliceData> {
   return fetchJson(`/slices/${encodeURIComponent(sliceName)}/networks`, {
@@ -452,6 +454,8 @@ export function updateNetwork(
     interface_ips?: Record<string, string>;
     interfaces?: string[];
     vlan?: string;
+    bandwidth?: number;
+    route_hops?: string[];
   }
 ): Promise<SliceData> {
   return fetchJson(
@@ -539,8 +543,22 @@ export interface PublicIpConfigureResult {
   subnet: string;
   gateway: string;
   public_ips: string[];
-  assignments: Array<{ node: string; interface: string; device: string; ip: string; prefixlen: number; ok: boolean; error: string }>;
-  routes: Array<{ node: string; interface: string; device?: string; destination: string; gateway?: string; ok: boolean; error: string }>;
+  assignments: Array<{
+    node: string; interface: string; device: string; ip: string; prefixlen: number; ok: boolean; error: string;
+    /** How the VM was configured: nmcli/netplan survive a reboot, ip does not. */
+    backend?: 'nmcli' | 'netplan' | 'ip' | 'none';
+    persistent?: boolean;
+    /** The management default route went missing and was put back. */
+    mgmt_restored?: boolean;
+    /** Something on the VM needs a person's attention. */
+    warning?: string;
+  }>;
+  routes: Array<{
+    node: string; interface: string; device?: string; destination: string; gateway?: string; ok: boolean; error: string;
+    /** Set when the default went into a policy-routing table (management default kept). */
+    policy_table?: number;
+    note?: string;
+  }>;
   skipped: Array<{ node: string; interface: string; reason: string }>;
 }
 
@@ -907,6 +925,19 @@ export function listSites(maxAge?: number): Promise<SiteInfo[]> {
 export function listLinks(maxAge?: number): Promise<LinkInfo[]> {
   const params = maxAge !== undefined ? `?max_age=${maxAge}` : '';
   return fetchJson(`/links${params}`);
+}
+
+/** Backbone paths between two sites; pass `hops` to also evaluate that route. */
+export function findLinkPaths(
+  source: string,
+  dest: string,
+  opts: { bandwidth?: number; hops?: string[]; limit?: number } = {},
+): Promise<BackbonePathsResult> {
+  const params = new URLSearchParams({ source, dest });
+  if (opts.bandwidth !== undefined) params.set('bandwidth', String(opts.bandwidth));
+  if (opts.hops !== undefined) params.set('hops', opts.hops.join(','));
+  if (opts.limit !== undefined) params.set('limit', String(opts.limit));
+  return fetchJson(`/links/paths?${params.toString()}`);
 }
 
 export function listFacilityPorts(maxAge?: number): Promise<FacilityPortInfo[]> {
@@ -2507,11 +2538,16 @@ export function stopChatStream(requestId: string): Promise<{ status: string }> {
   return fetchJson('/ai/chat/stop', { method: 'POST', body: JSON.stringify({ request_id: requestId }) });
 }
 
+/** How long the chat stream may stay silent before the panel gives up on it. The
+ * backend sends a keepalive every 15 s (app/sse_heartbeat.py), so this only
+ * fires when the connection is really gone. */
+export const CHAT_STREAM_STALL_MS = 90_000;
+
 export async function* streamChat(
   messages: Array<{ role: string; content: string }>,
   model: string,
-  options?: { agent?: string; sliceContext?: string; requestId?: string; conversationId?: string; signal?: AbortSignal },
-): AsyncGenerator<{ content?: string; error?: string; done?: boolean }> {
+  options?: { agent?: string; sliceContext?: string; requestId?: string; conversationId?: string; signal?: AbortSignal; stallMs?: number },
+): AsyncGenerator<{ content?: string; error?: string; done?: boolean; interrupted?: boolean }> {
   const res = await fetch(`${BASE}/ai/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -2532,9 +2568,33 @@ export async function* streamChat(
   const reader = res.body?.getReader();
   if (!reader) { yield { error: 'No response body' }; return; }
   const decoder = new TextDecoder();
+  const stallMs = options?.stallMs ?? CHAT_STREAM_STALL_MS;
   let buffer = '';
   while (true) {
-    const { done, value } = await reader.read();
+    // The backend sends a keepalive comment every 15 s while a turn is busy,
+    // so a long silence means the connection is gone even if the socket
+    // still looks open. Without this the panel showed a step as running for
+    // hours after the turn had stopped.
+    let stallTimer: ReturnType<typeof setTimeout> | undefined;
+    const stalled = new Promise<'stalled'>((resolve) => {
+      stallTimer = setTimeout(() => resolve('stalled'), stallMs);
+    });
+    let next: ReadableStreamReadResult<Uint8Array> | 'stalled';
+    try {
+      next = await Promise.race([reader.read(), stalled]);
+    } finally {
+      clearTimeout(stallTimer);
+    }
+    if (next === 'stalled') {
+      reader.cancel().catch(() => { /* already closed */ });
+      if (options?.requestId) stopChatStream(options.requestId).catch(() => { /* backend may be gone */ });
+      yield {
+        error: `Lost contact with the assistant: nothing arrived for ${Math.round(stallMs / 1000)} seconds, so the request was stopped. Steps that finished are kept in the conversation; ask the assistant to check where it got to and continue.`,
+        interrupted: true,
+      };
+      return;
+    }
+    const { done, value } = next;
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split('\n');
@@ -2546,6 +2606,11 @@ export async function* streamChat(
       try { yield JSON.parse(data); } catch { /* skip */ }
     }
   }
+  // Every complete turn ends with [DONE]; a stream that just stops was cut off.
+  yield {
+    error: 'The connection to the assistant closed before the reply finished. Steps that finished are kept in the conversation; ask the assistant to check where it got to and continue.',
+    interrupted: true,
+  };
 }
 
 export interface ChatCaptureStatus { configured: boolean; capture_conversations: boolean }
@@ -3764,6 +3829,23 @@ export function testSetting(settingName: string, body?: Record<string, unknown>)
   });
 }
 
+export type AiKeyProvider = 'fabric' | 'nrp';
+
+/** Check a pasted model API key with its provider and store it (400 with the reason when refused). */
+export function saveAiKey(provider: AiKeyProvider, apiKey: string, force = false): Promise<{
+  status: string; saved: boolean; checked: boolean; message: string; model_count?: number | null;
+}> {
+  return fetchJson(`/config/ai-key/${provider}`, {
+    method: 'PUT',
+    body: JSON.stringify({ api_key: apiKey, force }),
+  });
+}
+
+/** Remove a stored model API key. */
+export function removeAiKey(provider: AiKeyProvider): Promise<{ status: string; removed: boolean }> {
+  return fetchJson(`/config/ai-key/${provider}`, { method: 'DELETE' });
+}
+
 export function testAllSettings(): Promise<Record<string, SettingTestResult>> {
   return fetchJson('/settings/test-all', { method: 'POST' });
 }
@@ -3829,4 +3911,208 @@ export function getMCPServer(name: string, force = false): Promise<MCPServerInfo
 
 export function probeMCPServer(name: string): Promise<MCPServerStatus> {
   return fetchJson(`/ai/mcp/servers/${encodeURIComponent(name)}/probe`, { method: 'POST' });
+}
+
+// --- Assistant mode and protection view (WARP; backend app/routes/policy.py) ---
+
+/** A ceiling that lowered the mode's level: the rulebook, the environment or the model. */
+export interface PolicyCap {
+  kind: 'rulebook' | 'environment' | 'model' | string;
+  value: string;
+  level: string;
+}
+
+export interface PolicyModeOption {
+  id: string;
+  label: string;
+  level: string;
+  effective_level: string;
+  capped_by: PolicyCap[];
+  /** False when the mode cannot be chosen yet (Handle it needs a project limit). */
+  available?: boolean;
+  unavailable_reason?: string;
+}
+
+export interface PolicyModeStatus {
+  ok: boolean;
+  /** False while the gate only records its decisions. */
+  enforcing: boolean;
+  default_mode: string | null;
+  /** Show every tool call's explanation. Always true in Guide me. */
+  explain_steps?: boolean;
+  /** True in Guide me, where the switch cannot be turned off. */
+  explain_steps_locked?: boolean;
+  /** The one-time Guide me offer was answered. */
+  guide_offered?: boolean;
+  mode?: string;
+  label?: string;
+  mode_level?: string;
+  level?: string;
+  environment?: string;
+  model_tier?: string | null;
+  capped_by?: PolicyCap[];
+  modes: PolicyModeOption[];
+}
+
+export type ProtectionStatus = 'in_force' | 'not_in_force' | 'advisory' | 'unknown';
+
+export interface ProtectionRow {
+  id: string;
+  title: string;
+  status: ProtectionStatus;
+  summary: string;
+  details: string[];
+  enforced_by: string;
+}
+
+export interface ProtectionView {
+  checked_at: string;
+  enforcing: boolean;
+  rows: ProtectionRow[];
+}
+
+/** The gate's decision on one tool call, sent with the chat's `tool_call` event. */
+export interface ToolGateDecision {
+  decision: 'auto' | 'ask' | 'deny';
+  rule: string;
+  level: string;
+  effects: string[];
+  asks: string[];
+  enforcing: boolean;
+}
+
+function modelParam(model?: string): string {
+  return model ? `?model=${encodeURIComponent(model)}` : '';
+}
+
+export function getPolicyMode(model?: string): Promise<PolicyModeStatus> {
+  return fetchJson(`/policy/mode${modelParam(model)}`);
+}
+
+export function setPolicyMode(mode: string, model?: string): Promise<PolicyModeStatus> {
+  return fetchJson(`/policy/mode${modelParam(model)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode }),
+  });
+}
+
+/** Save the explain switch and/or mark the Guide me offer answered (and optionally a mode). */
+export function updatePolicySettings(
+  patch: { mode?: string; explain_steps?: boolean; guide_offered?: boolean },
+  model?: string,
+): Promise<PolicyModeStatus> {
+  return fetchJson(`/policy/mode${modelParam(model)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+}
+
+/** Where a tool call acts (backend app/tool_steps.py). */
+export type ToolScope = 'read' | 'draft' | 'local' | 'fabric' | 'chameleon' | 'sphere' | 'external';
+
+/** How a tool call ended: sent with the chat's `tool_result` event. */
+export type ToolStatus = 'ok' | 'failed' | 'timeout' | 'not_run' | 'waiting';
+
+/** An approval after the Approve or Deny button (backend app/approvals.py). */
+export interface ApprovalOutcome {
+  approval_id: string;
+  state: 'pending' | 'approved' | 'denied' | 'expired' | 'voided' | 'consumed';
+  tool: string;
+  result?: string | null;
+  result_status?: ToolStatus | null;
+  /** From Approve: 'running' while the call runs after the response. */
+  status?: ToolStatus | 'running';
+}
+
+/**
+ * The Approve button: approve the call and run exactly it. Resolves at once
+ * with status 'running'; the call runs after the response (a long one would
+ * outlast a proxy timeout), so poll getApproval for its result_status.
+ */
+export function approveAndRun(approvalId: string): Promise<ApprovalOutcome> {
+  return fetchJson(`/approvals/${encodeURIComponent(approvalId)}/approve?run=true`, { method: 'POST' });
+}
+
+export function getApproval(approvalId: string): Promise<ApprovalOutcome> {
+  return fetchJson(`/approvals/${encodeURIComponent(approvalId)}`);
+}
+
+/** A waiting call as the approvals tray lists it (any surface: chat, a coding agent's REST call, MCP). */
+export interface PendingApproval extends ApprovalOutcome {
+  surface: 'chat' | 'harness' | 'rest' | string;
+  arguments: Record<string, unknown>;
+  effects: string[];
+  resource_id?: string | null;
+  conversation_id?: string;
+  created: number;
+  expires: number;
+  /** What the gate saw: for a REST call, its method and concrete path. */
+  shown?: { method?: string; path?: string };
+}
+
+export function listApprovals(state: ApprovalOutcome['state'] = 'pending'): Promise<{ approvals: PendingApproval[] }> {
+  return fetchJson(`/approvals?state=${encodeURIComponent(state)}`);
+}
+
+/**
+ * Approve without running: for a coding agent's call, which the agent then
+ * sends again with the approval (it runs once). A chat call uses approveAndRun.
+ */
+export function approveApproval(approvalId: string): Promise<ApprovalOutcome> {
+  return fetchJson(`/approvals/${encodeURIComponent(approvalId)}/approve`, { method: 'POST' });
+}
+
+/** The Deny button: the call is not run. */
+export function denyApproval(approvalId: string): Promise<ApprovalOutcome> {
+  return fetchJson(`/approvals/${encodeURIComponent(approvalId)}/deny`, { method: 'POST' });
+}
+
+export function getProtectionView(model?: string): Promise<ProtectionView> {
+  return fetchJson(`/protection${modelParam(model)}`);
+}
+
+// --- Saved assistant conversations (backend app/routes/chat_history.py) ---
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ChatSessionMessage {
+  role: 'user' | 'assistant';
+  content: string;
+  toolCalls?: { name: string; arguments: Record<string, unknown>; result?: string; reason?: string; status?: ToolStatus }[];
+}
+
+export interface ChatSessionDetail {
+  id: string;
+  title: string;
+  updated_at: string;
+  model: string;
+  messages: ChatSessionMessage[];
+}
+
+export function listChatSessions(): Promise<{ sessions: ChatSessionSummary[] }> {
+  return fetchJson('/ai/chat/sessions');
+}
+
+export function getChatSession(id: string): Promise<ChatSessionDetail> {
+  return fetchJson(`/ai/chat/sessions/${encodeURIComponent(id)}`);
+}
+
+export function renameChatSession(id: string, title: string): Promise<{ id: string; title: string }> {
+  return fetchJson(`/ai/chat/sessions/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title }),
+  });
+}
+
+export function deleteChatSession(id: string): Promise<{ deleted: string }> {
+  return fetchJson(`/ai/chat/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }

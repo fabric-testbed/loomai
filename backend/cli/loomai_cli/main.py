@@ -105,6 +105,7 @@ from loomai_cli.commands.jupyter import jupyter, notebooks  # noqa: E402
 from loomai_cli.commands.experiments import experiments  # noqa: E402
 from loomai_cli.commands.users import users  # noqa: E402
 from loomai_cli.commands.trovi import trovi  # noqa: E402
+from loomai_cli.commands.approvals import approvals  # noqa: E402
 
 cli.add_command(slices)
 cli.add_command(nodes)
@@ -145,6 +146,7 @@ cli.add_command(notebooks)
 cli.add_command(experiments)
 cli.add_command(users)
 cli.add_command(trovi)
+cli.add_command(approvals)
 
 
 # Shell completion helper

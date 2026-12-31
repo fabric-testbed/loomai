@@ -2,20 +2,44 @@
 import InAppSelect from './InAppSelect';
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { getAiModels, getDefaultModel, setDefaultModel as apiSetDefaultModel, refreshAiModels, getChatAgents, streamChat, stopChatStream, getConfig, getModelCapabilities, sendChatFeedback, sendChatGiveUp, getChatCaptureStatus } from '../api/client';
-import type { AIModelCapabilities, ChatAgent, GiveUpTag } from '../api/client';
+import remarkGfm from 'remark-gfm';
+import { cleanAnswer } from '../utils/chatAnswer';
+import { getAiModels, getDefaultModel, setDefaultModel as apiSetDefaultModel, refreshAiModels, getChatAgents, streamChat, stopChatStream, getConfig, getModelCapabilities, sendChatFeedback, sendChatGiveUp, getChatCaptureStatus, listChatSessions, getChatSession, renameChatSession, deleteChatSession } from '../api/client';
+import type { AIModelCapabilities, ChatAgent, GiveUpTag, ToolGateDecision } from '../api/client';
 import '../styles/ai-chat-panel.css';
 import { assetUrl } from '../utils/assetUrl';
 import { Modal } from './Modal';
+import { GateChip, GuideOffer, ModeBar, usePolicyMode } from './AssistantProtection';
+import { ApprovalButtons, ScopeTag, StatusChip, StepDetails, stepIcon, stepState } from './ToolStep';
+import type { ToolScope, ToolStatus } from '../api/client';
+import { ConversationMenu, NEW_CHAT_NAME, sortConversations, titleFromText } from './ChatConversations';
+import type { ConversationMeta } from './ChatConversations';
 import { ASSISTANT_DRAFT_EVENT, ensureEpisodeForChat, linkTurnToEpisode, takePendingDraft } from '../utils/assistantHandoff';
 
 const VISIBLE_TOOL_COUNT = 3;
 
+const MARKDOWN_PLUGINS = [remarkGfm];
+/** Wide tables scroll inside the bubble instead of widening the panel. */
+const MARKDOWN_COMPONENTS = {
+  table: ({ node: _node, ...props }: React.ComponentPropsWithoutRef<'table'> & { node?: unknown }) => (
+    <div className="ai-chat-table-wrap"><table {...props} /></div>
+  ),
+};
+
 interface ToolCall {
   name: string;
   arguments: Record<string, unknown>;
+  /** What the policy gate decided for this call (absent from older backends). */
+  gate?: ToolGateDecision;
+  /** The model's own account of why it made the call (shown labelled as such). */
+  reason?: string;
+  /** Where the call acts, and the FABlib for it: built by the backend (app/tool_steps.py). */
+  scope?: ToolScope;
+  code?: string;
   result?: string;
+  status?: ToolStatus;
   summary?: string;
+  /** Set when the user opens or closes the step; unset follows "Explain every step". */
   expanded?: boolean;
 }
 
@@ -109,6 +133,9 @@ interface ChatStore {
 
 const _stores = new Map<string, ChatStore>();
 
+/** For tests: forget every conversation held in memory. */
+export function _resetChatStoresForTests() { _stores.clear(); }
+
 function getStore(id: string): ChatStore {
   let s = _stores.get(id);
   if (!s) {
@@ -158,12 +185,6 @@ function _persistMessages(id: string, messages: ChatMessage[]) {
 // Conversation list management (persisted to localStorage)
 // ---------------------------------------------------------------------------
 
-interface ConversationMeta {
-  id: string;
-  name: string;
-  createdAt: number;
-}
-
 const CONV_LIST_KEY = 'loomai-conversations';
 const ACTIVE_CONV_KEY = 'loomai-active-conversation';
 
@@ -190,7 +211,7 @@ function _ensureDefaultConversation(): { convs: ConversationMeta[]; activeId: st
   let convs = _loadConversations();
   let activeId = _getActiveConvId();
   if (convs.length === 0) {
-    const defaultConv: ConversationMeta = { id: 'default', name: 'Chat 1', createdAt: Date.now() };
+    const defaultConv: ConversationMeta = { id: 'default', name: NEW_CHAT_NAME, createdAt: Date.now() };
     convs = [defaultConv];
     activeId = 'default';
     _saveConversations(convs);
@@ -284,7 +305,7 @@ async function runModuleStream(
       // Tool call notification
       if ((chunk as any).tool_call) {
         const tc = (chunk as any).tool_call;
-        currentToolCalls = [...currentToolCalls, { name: tc.name, arguments: tc.arguments }];
+        currentToolCalls = [...currentToolCalls, { name: tc.name, arguments: tc.arguments, gate: tc.gate, reason: tc.reason, scope: tc.scope, code: tc.code }];
         if (MUTATING_TOOLS.has(tc.name)) store.didMutate = true;
         const msgs = [...store.messages];
         const last = msgs[msgs.length - 1];
@@ -300,7 +321,7 @@ async function runModuleStream(
       if ((chunk as any).tool_result) {
         const tr = (chunk as any).tool_result;
         currentToolCalls = currentToolCalls.map(tc =>
-          tc.name === tr.name && !tc.result ? { ...tc, result: tr.result, summary: tr.summary } : tc
+          tc.name === tr.name && !tc.result ? { ...tc, result: tr.result, summary: tr.summary, status: tr.status } : tc
         );
         const msgs = [...store.messages];
         const last = msgs[msgs.length - 1];
@@ -432,11 +453,15 @@ export function GiveUpRow({ reason, onPick, onClose }: {
 // ToolCallsView — collapsible tool call list
 // ---------------------------------------------------------------------------
 
-function ToolCallsView({ toolCalls, msgIdx, onToggle, isStreaming }: {
+function ToolCallsView({ toolCalls, msgIdx, onToggle, onUpdate, isStreaming, explainAll }: {
   toolCalls: ToolCall[];
   msgIdx: number;
-  onToggle: (msgIdx: number, toolIdx: number) => void;
+  onToggle: (msgIdx: number, toolIdx: number, open: boolean) => void;
+  /** Change one step, e.g. its result after the Approve button ran it. */
+  onUpdate?: (msgIdx: number, toolIdx: number, patch: Partial<ToolCall>) => void;
   isStreaming: boolean;
+  /** "Explain every step" (always on in Guide me): steps open unless the user closed them. */
+  explainAll?: boolean;
 }) {
   const [showAll, setShowAll] = useState(false);
   const total = toolCalls.length;
@@ -468,34 +493,30 @@ function ToolCallsView({ toolCalls, msgIdx, onToggle, isStreaming }: {
       )}
       {visibleTools.map((tc, vi) => {
         const ti = offset + vi;
+        const state = stepState(tc, isStreaming);
+        const open = tc.expanded ?? !!explainAll;
         return (
-          <div key={ti} className={`ai-chat-tool-card${!tc.result && isStreaming ? ' running' : ''}`}>
+          <div key={ti} className={`ai-chat-tool-card ai-step-${state}${open ? ' open' : ''}`} data-testid="ai-chat-tool-card">
             <button
               className="ai-chat-tool-header"
-              onClick={() => onToggle(msgIdx, ti)}
+              onClick={() => onToggle(msgIdx, ti, !open)}
+              aria-expanded={open}
             >
               <span className="ai-chat-tool-step">{ti + 1}.</span>
-              <span className="ai-chat-tool-icon">{tc.result ? '\u2713' : isStreaming ? '\u23F3' : '\u25B6'}</span>
+              <span className={`ai-chat-tool-icon ${state}`} aria-hidden="true">{stepIcon(state)}</span>
               <span className={`ai-chat-tool-name${MUTATING_TOOLS.has(tc.name) ? ' mutating' : ''}`}>{tc.name.replace(/_/g, ' ')}</span>
+              <ScopeTag scope={tc.scope} />
               {tc.summary && <span className="ai-chat-tool-summary">{'\u2014'} {tc.summary}</span>}
-              <span className="ai-chat-tool-toggle">{tc.expanded ? '\u25B4' : '\u25BE'}</span>
+              <span className="ai-step-chips">
+                {tc.gate && tc.gate.decision !== 'auto' && <GateChip gate={tc.gate} state={state} />}
+                <StatusChip state={state} call={tc} />
+              </span>
+              <span className="ai-chat-tool-toggle">{open ? '\u25B4' : '\u25BE'}</span>
             </button>
-            {tc.expanded && (
-              <div className="ai-chat-tool-detail">
-                <div className="ai-chat-tool-section">
-                  <span className="ai-chat-tool-section-label">Args</span>
-                  <pre>{JSON.stringify(tc.arguments, null, 2)}</pre>
-                </div>
-                {tc.result && (
-                  <div className="ai-chat-tool-section">
-                    <span className="ai-chat-tool-section-label">Result</span>
-                    <pre>{(() => {
-                      try { return JSON.stringify(JSON.parse(tc.result), null, 2); } catch { return tc.result; }
-                    })()}</pre>
-                  </div>
-                )}
-              </div>
+            {state === 'waiting' && onUpdate && (
+              <ApprovalButtons call={tc} onDone={patch => onUpdate(msgIdx, ti, patch)} />
             )}
+            {open && <StepDetails call={tc} />}
           </div>
         );
       })}
@@ -584,27 +605,127 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
   const storeKey = persistId ? `conv-${activeConvId}` : null;
   const store = storeKey ? getStore(storeKey) : null;
 
+  /** The backend keys a conversation by the panel's store key. */
+  const serverId = (id: string) => `conv-${id}`;
+
+  const updateConversations = useCallback((change: (prev: ConversationMeta[]) => ConversationMeta[]) => {
+    setConversations(prev => {
+      const next = change(prev);
+      _saveConversations(next);
+      return next;
+    });
+  }, []);
+
+  /** Fill a conversation this browser has no messages for from the backend copy. */
+  const hydrateConversation = useCallback((id: string) => {
+    const key = `conv-${id}`;
+    const target = getStore(key);
+    if (target.messages.length > 0) return;
+    getChatSession(serverId(id)).then(detail => {
+      if (target.messages.length > 0 || !detail?.messages?.length) return;
+      target.messages = detail.messages.map(m => (
+        m.role === 'assistant' ? { ...m, id: newMessageId(), model: detail.model || undefined } : { ...m }
+      ));
+      _persistMessages(key, target.messages);
+      target.listener?.();
+    }).catch(() => { /* not saved on the backend: start empty */ });
+  }, []);
+
+  // Conversations saved on the backend (e.g. from another browser) join the list.
+  useEffect(() => {
+    if (!persistId) return;
+    listChatSessions().then(({ sessions }) => {
+      updateConversations(prev => {
+        const byId = new Map(prev.map(c => [c.id, c]));
+        for (const sess of sessions || []) {
+          if (!sess.id.startsWith('conv-')) continue;
+          const id = sess.id.slice('conv-'.length);
+          const updatedAt = Date.parse(sess.updated_at) || undefined;
+          const local = byId.get(id);
+          if (!local) {
+            if (!sess.message_count && !sess.title) continue;
+            byId.set(id, {
+              id, name: sess.title || NEW_CHAT_NAME, createdAt: Date.parse(sess.created_at) || updatedAt || Date.now(),
+              updatedAt, titleSource: sess.title ? 'auto' : undefined,
+            });
+          } else {
+            const next = { ...local };
+            if (sess.title && local.titleSource !== 'user') { next.name = sess.title; next.titleSource = 'auto'; }
+            if (updatedAt && (!local.updatedAt || updatedAt > local.updatedAt)) next.updatedAt = updatedAt;
+            byId.set(id, next);
+          }
+        }
+        return [...byId.values()];
+      });
+    }).catch(() => { /* backend list unavailable: the local list still works */ });
+    hydrateConversation(activeConvId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [persistId]);
+
+  // A pop-out window shares this browser's storage: follow its list.
+  useEffect(() => {
+    if (!persistId) return;
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === CONV_LIST_KEY) setConversations(_loadConversations());
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [persistId]);
+
   const handleSwitchConversation = useCallback((id: string) => {
     setActiveConvId(id);
     _setActiveConvId(id);
-  }, []);
+    hydrateConversation(id);
+  }, [hydrateConversation]);
+
+  const handleNewConversation = useCallback(() => {
+    const current = conversations.find(c => c.id === activeConvId);
+    // An empty conversation is already a new chat: reuse it.
+    if (current && getStore(`conv-${current.id}`).messages.length === 0) return;
+    const rand = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+      ? crypto.randomUUID().slice(0, 8) : Math.random().toString(36).slice(2, 10);
+    const conv: ConversationMeta = { id: `c-${Date.now().toString(36)}-${rand}`, name: NEW_CHAT_NAME, createdAt: Date.now() };
+    updateConversations(prev => [conv, ...prev]);
+    setActiveConvId(conv.id);
+    _setActiveConvId(conv.id);
+  }, [conversations, activeConvId, updateConversations]);
+
+  const handleRenameConversation = useCallback((id: string, name: string) => {
+    const clean = name.split(/\s+/).filter(Boolean).join(' ').slice(0, 120);
+    const current = conversations.find(c => c.id === id);
+    if (!clean || !current || clean === current.name) return;
+    updateConversations(prev => prev.map(c => (c.id === id ? { ...c, name: clean, titleSource: 'user' } : c)));
+    renameChatSession(serverId(id), clean).catch(() => { /* kept locally */ });
+  }, [conversations, updateConversations]);
 
   const handleDeleteConversation = useCallback((id: string) => {
-    const updated = conversations.filter(c => c.id !== id);
     // Clean up localStorage for this conversation
     try { localStorage.removeItem(`loomai-chat-conv-${id}`); } catch { /* ignore */ }
     _stores.delete(`conv-${id}`);
+    deleteChatSession(serverId(id)).catch(() => { /* not saved on the backend */ });
+    const updated = conversations.filter(c => c.id !== id);
     if (updated.length === 0) {
-      const defaultConv: ConversationMeta = { id: 'default', name: 'Chat 1', createdAt: Date.now() };
-      updated.push(defaultConv);
+      updated.push({ id: `c-${Date.now().toString(36)}`, name: NEW_CHAT_NAME, createdAt: Date.now() });
     }
     setConversations(updated);
     _saveConversations(updated);
     if (id === activeConvId) {
-      setActiveConvId(updated[0].id);
-      _setActiveConvId(updated[0].id);
+      const next = sortConversations(updated)[0].id;
+      setActiveConvId(next);
+      _setActiveConvId(next);
+      hydrateConversation(next);
     }
-  }, [conversations, activeConvId]);
+  }, [conversations, activeConvId, hydrateConversation]);
+
+  /** After a message is sent: record the activity and name an unnamed conversation. */
+  const noteConversationMessage = useCallback((text: string) => {
+    updateConversations(prev => prev.map(c => {
+      if (c.id !== activeConvId) return c;
+      const next = { ...c, updatedAt: Date.now() };
+      if (!c.titleSource) { next.name = titleFromText(text) || c.name; next.titleSource = 'auto'; }
+      return next;
+    }));
+  }, [activeConvId, updateConversations]);
 
   // --- Local state (used when no persistId) ---
   const [localMessages, setLocalMessages] = useState<ChatMessage[]>([]);
@@ -645,6 +766,8 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [refreshMsg, setRefreshMsg] = useState('');
   const [selectedModel, setSelectedModel] = useState(store?.selectedModel || '');
+  // The WARP mode and the "Explain every step" switch (app/routes/policy.py).
+  const [policyMode, setPolicyMode] = usePolicyMode(selectedModel || undefined);
   const selectedModelRef = useRef(selectedModel);
   useEffect(() => { selectedModelRef.current = selectedModel; }, [selectedModel]);
   const [selectedAgent, setSelectedAgent] = useState(store?.selectedAgent || '');
@@ -845,6 +968,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
 
     if (store && storeKey) {
       // Persistent mode: delegate to module-level stream runner
+      noteConversationMessage(text);
       store.toolLimitReached = false;
       store.messages = [...store.messages, userMsg];
       store.listener?.();
@@ -904,7 +1028,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
           }
           if ((chunk as any).tool_call) {
             const tc = (chunk as any).tool_call;
-            currentToolCalls = [...currentToolCalls, { name: tc.name, arguments: tc.arguments }];
+            currentToolCalls = [...currentToolCalls, { name: tc.name, arguments: tc.arguments, gate: tc.gate, reason: tc.reason, scope: tc.scope, code: tc.code }];
             if (MUTATING_TOOLS.has(tc.name)) localDidMutateRef.current = true;
             setLocalMessages(prev => {
               const u = [...prev]; const l = u[u.length - 1];
@@ -915,7 +1039,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
           }
           if ((chunk as any).tool_result) {
             const tr = (chunk as any).tool_result;
-            currentToolCalls = currentToolCalls.map(tc => tc.name === tr.name && !tc.result ? { ...tc, result: tr.result } : tc);
+            currentToolCalls = currentToolCalls.map(tc => tc.name === tr.name && !tc.result ? { ...tc, result: tr.result, summary: tr.summary, status: tr.status } : tc);
             setLocalMessages(prev => {
               const u = [...prev]; const l = u[u.length - 1];
               if (l?.role === 'assistant') u[u.length - 1] = { ...l, toolCalls: [...currentToolCalls] };
@@ -950,7 +1074,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
         if (localDidMutateRef.current && onSliceChanged) onSliceChanged();
       }
     }
-  }, [input, messages, streaming, selectedModel, selectedAgent, sliceContext, onSliceChanged, store, storeKey, localMessages]);
+  }, [input, messages, streaming, selectedModel, selectedAgent, sliceContext, onSliceChanged, store, storeKey, localMessages, noteConversationMessage]);
 
   const handleStop = useCallback(() => {
     if (store && storeKey) {
@@ -982,13 +1106,19 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
   const handleClear = useCallback(() => {
     if (store && storeKey) {
       clearModuleChat(storeKey);
+      _persistMessages(storeKey, []);
+      // The backend copy would otherwise be merged back into the next turn.
+      deleteChatSession(storeKey).catch(() => { /* not saved on the backend */ });
+      updateConversations(prev => prev.map(c => (
+        c.id === activeConvId && c.titleSource === 'auto' ? { ...c, name: NEW_CHAT_NAME, titleSource: undefined } : c
+      )));
     } else {
       if (localStreaming) handleStop();
       setLocalMessages([]);
       setLocalError('');
       setLocalGiveUp(null);
     }
-  }, [store, storeKey, localStreaming, handleStop]);
+  }, [store, storeKey, localStreaming, handleStop, activeConvId, updateConversations]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); return; }
@@ -1071,13 +1201,13 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
       .catch(() => setRatingFailed(id));
   }, [commentText, storeKey]);
 
-  const toggleToolExpanded = useCallback((msgIdx: number, toolIdx: number) => {
+  const updateToolCall = useCallback((msgIdx: number, toolIdx: number, patch: Partial<ToolCall>) => {
     if (store) {
       const msgs = [...store.messages];
       const msg = msgs[msgIdx];
       if (msg?.toolCalls) {
         const tcs = [...msg.toolCalls];
-        tcs[toolIdx] = { ...tcs[toolIdx], expanded: !tcs[toolIdx].expanded };
+        tcs[toolIdx] = { ...tcs[toolIdx], ...patch };
         msgs[msgIdx] = { ...msg, toolCalls: tcs };
         store.messages = msgs;
         store.listener?.();
@@ -1088,13 +1218,27 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
         const msg = updated[msgIdx];
         if (msg?.toolCalls) {
           const tcs = [...msg.toolCalls];
-          tcs[toolIdx] = { ...tcs[toolIdx], expanded: !tcs[toolIdx].expanded };
+          tcs[toolIdx] = { ...tcs[toolIdx], ...patch };
           updated[msgIdx] = { ...msg, toolCalls: tcs };
         }
         return updated;
       });
     }
   }, [store]);
+
+  const toggleToolExpanded = useCallback((msgIdx: number, toolIdx: number, open: boolean) => {
+    updateToolCall(msgIdx, toolIdx, { expanded: open });
+  }, [updateToolCall]);
+
+  /** After Approve ran a call (or Deny refused it): show the outcome, refresh slices if it changed one. */
+  const settleApproval = useCallback((msgIdx: number, toolIdx: number, patch: Partial<ToolCall>) => {
+    // The backend summarised the call while it waited; say how it ended instead
+    const summary = patch.status === 'ok' ? 'Approved and run'
+      : patch.status === 'not_run' ? 'Not run'
+      : 'Approved; it did not finish cleanly';
+    updateToolCall(msgIdx, toolIdx, { summary, ...patch });
+    if (patch.status === 'ok' && onSliceChanged) onSliceChanged();
+  }, [updateToolCall, onSliceChanged]);
 
   const selectedSource = modelSourceForValue(selectedModel, customModels);
   const selectedLocalModel =
@@ -1133,7 +1277,18 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
         {panelIcon && !fullScreen && <span style={{ cursor: 'grab' }}>{panelIcon === '__loomai_icon__' ? <img src={assetUrl('/loomai-icon-transparent.svg')} alt="" style={{ height: 14 }} /> : panelIcon}</span>}
         <img src={assetUrl('/loomai-wordmark-transparent-light-ink-trimmed.svg')} alt="LoomAI" className="ai-chat-header-wordmark ai-chat-wordmark-light" />
         <img src={assetUrl('/loomai-wordmark-transparent-dark-ink-trimmed.svg')} alt="LoomAI" className="ai-chat-header-wordmark ai-chat-wordmark-dark" />
-        <button className="ai-chat-new-btn" onClick={handleClear} title="Clear current chat">{'\u21BA'}</button>
+        {store && (
+          <ConversationMenu
+            conversations={conversations}
+            activeId={activeConvId}
+            disabled={streaming}
+            onSwitch={handleSwitchConversation}
+            onNew={handleNewConversation}
+            onRename={handleRenameConversation}
+            onDelete={handleDeleteConversation}
+          />
+        )}
+        <button className="ai-chat-new-btn" onClick={handleClear} title="Clear this chat">{'\u21BA'}</button>
         {showPopout && <button className="ai-chat-popout-btn" onClick={() => window.open(`${(typeof window !== 'undefined' && window.__LOOMAI_BASE_PATH) || ''}/popout?tool=loomai`, '_blank')} title="Open in new tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" width="14" height="14"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" /><polyline points="15 3 21 3 21 9" /><line x1="10" y1="14" x2="21" y2="3" /></svg></button>}
         {!fullScreen && <button className="ai-chat-collapse-btn" onClick={onCollapse} title="Collapse">{'\u2715'}</button>}
       </div>
@@ -1220,6 +1375,8 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
         )}
       </div>
 
+      <ModeBar status={policyMode} model={selectedModel || undefined} disabled={streaming} onChange={setPolicyMode} />
+
       <div className="ai-chat-messages">
         {messages.length === 0 && !error && (
           <div className="ai-chat-empty">
@@ -1228,6 +1385,7 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
               Ask about your slice, FABRIC resources, or tell me to create and deploy experiments.
               {sliceContext && <><br /><strong>Slice context active</strong> — I can see your topology.</>}
             </div>
+            <GuideOffer status={policyMode} model={selectedModel || undefined} onChange={setPolicyMode} />
           </div>
         )}
         {messages.map((msg, i) => (
@@ -1256,14 +1414,16 @@ export default React.memo(function AIChatPanel({ onCollapse, dragHandleProps, pa
                   toolCalls={msg.toolCalls}
                   msgIdx={i}
                   onToggle={toggleToolExpanded}
+                  onUpdate={settleApproval}
                   isStreaming={streaming && i === messages.length - 1}
+                  explainAll={!!policyMode?.explain_steps}
                 />
               )}
               {msg.role === 'user' ? (
                 msg.content
               ) : (
                 <>
-                  {msg.content && <ReactMarkdown>{msg.content}</ReactMarkdown>}
+                  {msg.content && <ReactMarkdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS}>{cleanAnswer(msg.content)}</ReactMarkdown>}
                   {streaming && i === messages.length - 1 && !msg.content && msg.toolCalls && msg.toolCalls.length > 0 && !msg.toolCalls[msg.toolCalls.length - 1].result && (
                     <div className="ai-chat-tool-running">Running tool...</div>
                   )}

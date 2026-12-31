@@ -34,6 +34,9 @@ vi.mock('../api/client', () => ({
   resetToolConfig: vi.fn(),
   getOnboarding: vi.fn(() => Promise.resolve({ show_tour_on_login: true, capture_conversations: false, capture_conversations_answered: false, capture_configured: true })),
   updateOnboarding: vi.fn(),
+  saveAiKey: vi.fn(),
+  removeAiKey: vi.fn(),
+  createLlmKey: vi.fn(),
 }));
 
 vi.mock('../components/AppDialogProvider', () => ({
@@ -622,5 +625,87 @@ describe('ConfigureView', () => {
         }),
       }),
     }));
+  });
+  describe('model API keys', () => {
+    const openLlms = async () => {
+      renderConfigure();
+      const tabs = await screen.findAllByTestId('configure-section-tab');
+      fireEvent.click(tabs.find(tab => tab.getAttribute('data-section') === 'llms')!);
+      return screen.findByTestId('ai-key-input-fabric');
+    };
+
+    it('saves a pasted key from its own card and refreshes the status', async () => {
+      vi.mocked(api.saveAiKey).mockResolvedValue({ status: 'ok', saved: true, checked: true, message: 'Key accepted (12 models)', model_count: 12 });
+      const input = await openLlms();
+      const callsBefore = vi.mocked(api.getConfig).mock.calls.length;
+      fireEvent.change(input, { target: { value: '  sk-abc12345 ' } });
+      fireEvent.click(screen.getByTestId('ai-key-save-fabric'));
+      await waitFor(() => expect(api.saveAiKey).toHaveBeenCalledWith('fabric', '  sk-abc12345 ', false));
+      expect(await screen.findByTestId('ai-key-note-fabric')).toHaveTextContent('Saved. Key accepted (12 models)');
+      expect(input).toHaveValue('');
+      await waitFor(() => expect(vi.mocked(api.getConfig).mock.calls.length).toBeGreaterThan(callsBefore));
+      expect(api.saveSettings).not.toHaveBeenCalled();
+    });
+
+    it('keeps the field and says why when the provider rejects the key', async () => {
+      vi.mocked(api.saveAiKey).mockRejectedValue(new Error('The FABRIC AI server rejected this key (401)'));
+      const input = await openLlms();
+      fireEvent.change(input, { target: { value: 'sk-wrong123' } });
+      fireEvent.keyDown(input, { key: 'Enter' });
+      expect(await screen.findByTestId('ai-key-note-fabric')).toHaveTextContent('rejected this key (401)');
+      expect(input).toHaveValue('sk-wrong123');
+    });
+
+    it('tests the key in the field, or the saved key when the field is empty', async () => {
+      vi.mocked(api.testSetting).mockResolvedValue({ ok: true, message: 'Key accepted (3 models)' } as any);
+      vi.mocked(api.getConfig).mockResolvedValue({ configured: true, has_token: true, ai_api_key_set: true } as any);
+      const input = await openLlms();
+      fireEvent.change(input, { target: { value: 'sk-candidate1' } });
+      fireEvent.click(screen.getByTestId('ai-key-test-fabric'));
+      await waitFor(() => expect(api.testSetting).toHaveBeenCalledWith('ai_server', { api_key: 'sk-candidate1' }));
+      expect(await screen.findByTestId('ai-key-note-fabric')).toHaveTextContent('The key in the field: Key accepted');
+      fireEvent.change(input, { target: { value: '' } });
+      fireEvent.click(screen.getByTestId('ai-key-test-fabric'));
+      await waitFor(() => expect(api.testSetting).toHaveBeenLastCalledWith('ai_server', undefined));
+    });
+
+    it('lets a FABRIC token be created whatever the project list says while logged in', async () => {
+      await openLlms();
+      expect(screen.getByTestId('ai-key-create-fabric')).not.toBeDisabled();
+    });
+
+    it('never sends a typed key with the page-wide save', async () => {
+      const input = await openLlms();
+      fireEvent.change(input, { target: { value: 'sk-typed-not-saved' } });
+      const save = await screen.findByTestId('configure-save');
+      expect(save).toBeDisabled();  // a typed key is not a pending page change
+      fireEvent.click(screen.getAllByTestId('configure-section-tab').find(t => t.getAttribute('data-section') === 'ai-tools')!);
+      fireEvent.change(await screen.findByTestId('agent-lease-hours-input'), { target: { value: '12' } });
+      await waitFor(() => expect(save).not.toBeDisabled());
+      fireEvent.click(save);
+      await waitFor(() => expect(api.saveSettings).toHaveBeenCalled());
+      const sent = vi.mocked(api.saveSettings).mock.calls[0][0] as any;
+      expect(sent.ai.fabric_api_key).toBe('********');  // the server keeps what is stored
+      expect(sent.ai.nrp_api_key).toBe('********');
+      expect(JSON.stringify(vi.mocked(api.saveConfig).mock.calls)).not.toContain('sk-typed-not-saved');
+    });
+
+    it('a key action keeps the unsaved edits elsewhere on the page', async () => {
+      vi.mocked(api.saveAiKey).mockResolvedValue({ status: 'ok', saved: true, checked: true, message: 'Key accepted (1 models)' });
+      const input = await openLlms();
+      const tabs = screen.getAllByTestId('configure-section-tab');
+      fireEvent.click(tabs.find(t => t.getAttribute('data-section') === 'ai-tools')!);
+      fireEvent.change(await screen.findByTestId('agent-lease-hours-input'), { target: { value: '12' } });
+      const settingsLoads = vi.mocked(api.getSettings).mock.calls.length;
+      fireEvent.click(tabs.find(t => t.getAttribute('data-section') === 'llms')!);
+      fireEvent.change(await screen.findByTestId('ai-key-input-fabric'), { target: { value: 'sk-newkey-123' } });
+      fireEvent.click(screen.getByTestId('ai-key-save-fabric'));
+      expect(await screen.findByTestId('ai-key-note-fabric')).toHaveTextContent('Saved');
+      expect(vi.mocked(api.getSettings).mock.calls.length).toBe(settingsLoads);
+      fireEvent.click(tabs.find(t => t.getAttribute('data-section') === 'ai-tools')!);
+      expect(await screen.findByTestId('agent-lease-hours-input')).toHaveValue(12);
+      expect(await screen.findByTestId('configure-save')).not.toBeDisabled();
+      void input;
+    });
   });
 });

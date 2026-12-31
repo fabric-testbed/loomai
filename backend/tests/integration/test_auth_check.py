@@ -72,3 +72,19 @@ def test_login_brute_force_lockout(app, monkeypatch):
         assert "Retry-After" in r.headers
         assert c.post("/api/auth/login", json={"password": "hunter2"}).status_code == 429
     _auth._login_fails.clear()
+
+
+def test_check_refuses_an_agent_even_with_auth_disabled(app, monkeypatch):
+    # nginx adds the JupyterLab token to what it proxies; an agent passing
+    # this check would get a kernel as the backend's user
+    from app import request_actor
+
+    monkeypatch.setattr(_auth, "is_auth_enabled", lambda: False)
+    application = app
+    application.add_middleware(request_actor.ActorMiddleware)
+    with TestClient(application) as c:
+        assert c.get("/api/auth/check", headers={"X-LoomAI-Actor": "agent"}).status_code == 403
+        monkeypatch.setattr(request_actor, "_peer_is_agent", lambda scope: True)
+        assert c.get("/api/auth/check").status_code == 403
+        monkeypatch.setattr(request_actor, "_peer_is_agent", lambda scope: False)
+        assert c.get("/api/auth/check").status_code == 200

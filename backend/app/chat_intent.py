@@ -335,6 +335,20 @@ INTENT_PATTERNS: list[tuple[re.Pattern, str, Optional[Callable], str]] = [
 # Public API
 # ---------------------------------------------------------------------------
 
+#: Words a pattern can capture where a name belongs ("then submit it") that never name anything
+_NOT_A_NAME = frozenset({
+    "it", "this", "that", "them", "these", "those", "one", "ones", "all", "everything",
+    "again", "now", "please", "slice", "slices", "my", "the", "a", "an",
+})
+_NAME_ARGS = ("slice_name", "name", "node_name", "network_name", "template_name",
+              "weave_dir_name", "run_id")
+
+
+def _captured_a_pronoun(args: dict) -> bool:
+    return any(isinstance(args.get(k), str) and args[k].strip("'\".,;:!?").lower() in _NOT_A_NAME
+               for k in _NAME_ARGS)
+
+
 def detect_intent(message: str) -> tuple[str, dict, str]:
     """Detect intent from a user message.
 
@@ -352,6 +366,9 @@ def detect_intent(message: str) -> tuple[str, dict, str]:
         match = pattern.search(message)
         if match:
             args = extractor(match) if extractor else {}
+            if _captured_a_pronoun(args):
+                # "...then submit it": the name is not in the words; leave it to the model
+                continue
             logger.info("Intent detected: %s (confidence=%s) from '%s'",
                         tool_name or "(none)", confidence, message[:50])
             return (tool_name, args, confidence)

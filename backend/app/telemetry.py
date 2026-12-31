@@ -464,7 +464,7 @@ def _actor_kind() -> str:
 
 
 @contextlib.contextmanager
-def tool_span(name: str) -> Iterator[Any]:
+def tool_span(name: str, op_id: str | None = None) -> Iterator[Any]:
     """Span around one assistant tool dispatch. Arguments and results are never recorded.
 
     The caller finishes it with ``record_tool_result(span, result_text)`` or lets an
@@ -472,10 +472,12 @@ def tool_span(name: str) -> Iterator[Any]:
     """
     start = time.perf_counter()
     actor = _actor_kind()
-    op_id = str(uuid.uuid4())
+    op_id = op_id or str(uuid.uuid4())
     attrs = {"loomai.tool.name": name, "loomai.actor.kind": actor, "loomai.op_id": op_id}
+    from app.request_actor import fabric_op_id
     with _tracer.start_as_current_span("loomai.tool", kind=SpanKind.INTERNAL, attributes=attrs,
-                                       record_exception=False, set_status_on_exception=False) as span:
+                                       record_exception=False, set_status_on_exception=False) as span, \
+            fabric_op_id(op_id):
         status = "failed"
         try:
             yield span
@@ -534,6 +536,34 @@ def set_slice_id(span, slice_obj) -> None:
             span.set_attribute("loomai.resource.slice_id", str(sid))
     except Exception:
         pass
+
+
+def record_gate_decision(span, *, decision: str, rule: str, effects=(),
+                         level: str = "", policy_bundle: str = "") -> None:
+    """Attach the gate's decision to a tool span: classes and rule ids, no content.
+
+    The mode is not written: ``loomai.mode`` on the turn span already means
+    something else, and the level says what the gate applied.
+    """
+    if span is None or not span.is_recording():
+        return
+    span.set_attribute("loomai.gate.decision", decision)
+    span.set_attribute("loomai.gate.rule", rule)
+    if effects:
+        span.set_attribute("loomai.effects", list(effects))
+    if level:
+        span.set_attribute("loomai.level", level)
+    if policy_bundle:
+        span.set_attribute("loomai.policy_bundle", policy_bundle)
+
+
+def trace_id_of(span) -> str | None:
+    """The span's trace id as 32 hex digits, or None when tracing is off."""
+    try:
+        ctx = span.get_span_context()
+        return format(ctx.trace_id, "032x") if ctx and ctx.trace_id else None
+    except Exception:
+        return None
 
 
 def record_tool_result(span, result_text: str | None) -> None:

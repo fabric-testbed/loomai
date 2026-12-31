@@ -14,7 +14,6 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
-import shlex
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, HTTPException
@@ -23,6 +22,7 @@ from pydantic import BaseModel, Field
 from app.fablib_executor import run_in_fablib_pool
 from app.fablib_manager import get_fablib
 from app.fabric_call_manager import get_call_manager
+from app import ext_net_config
 from app.routes import slices as _slices
 from app.slice_registry import update_slice_state
 
@@ -182,6 +182,29 @@ def _granted_public_ips(net: Any) -> list[str]:
         return []
 
 
+def _subnet_candidates(net: Any, count: int) -> list[str]:
+    """The *count* addresses after the gateway, as FABlib's get_available_ips.
+
+    FABlib returns nothing for a network it does not consider instantiated
+    (no post_boot_config after the modify that added it), although FABRIC
+    already assigned the subnet and gateway; read those from the model.
+    """
+    try:
+        subnet = ipaddress.ip_network(_slices._network_subnet_for_runtime(net), strict=False)
+        gateway = ipaddress.ip_address(_slices._network_gateway_for_runtime(net))
+    except ValueError:
+        return []
+    if gateway not in subnet:
+        return []
+    last = subnet.broadcast_address
+    found: list[str] = []
+    addr = gateway + 1
+    while len(found) < count and addr < last:
+        found.append(str(addr))
+        addr += 1
+    return found
+
+
 def _pick_addresses(net: Any, count: int) -> list[str]:
     """Addresses to request so the network holds *count* public IPs in total.
 
@@ -208,6 +231,8 @@ def _pick_addresses(net: Any, count: int) -> list[str]:
             candidates = net.get_available_ips(count=count + len(chosen)) or []
         except Exception:
             candidates = []
+        if not candidates:
+            candidates = _subnet_candidates(net, count + len(chosen))
         for cand in candidates:
             if len(chosen) == count:
                 break
@@ -307,21 +332,6 @@ async def request_public_ips(slice_name: str, net_name: str, req: PublicIpReques
     return result
 
 
-def _default_route_command(family: str, gateway: str, dev: str) -> str:
-    """Add a default route unless the node already has one on another device.
-
-    The existing default route is normally the management network; replacing
-    it would cut the SSH path to the VM.
-    """
-    ip = "ip -6" if family == "ipv6" else "ip -4"
-    qdev = shlex.quote(dev)
-    return (
-        f"cur=$({ip} route show default | grep -v ' dev {dev}\\( \\|$\\)' | head -1); "
-        f'if [ -n "$cur" ]; then echo "__loomai_default_exists $cur"; '
-        f"else sudo {ip} route replace default via {shlex.quote(gateway)} dev {qdev}; fi"
-    )
-
-
 @router.post("/slices/{slice_name}/networks/{net_name}/public-ips/configure")
 async def configure_public_ips(
     slice_name: str, net_name: str, req: Optional[PublicIpConfigureRequest] = None,
@@ -330,8 +340,12 @@ async def configure_public_ips(
 
     Each interface on the network gets one granted address (an interface that
     already holds a granted address keeps it). Optional routes are added
-    through the network's gateway; a default route is only added when the VM
-    has none on another device.
+    through the network's gateway. The configuration is persistent
+    (NetworkManager or netplan, as FABlib does it; plain ``ip`` only when
+    neither is available) and never replaces a default route on another
+    device (the management network): when one exists, the Ext default goes
+    into a policy-routing table used only by traffic from the public address.
+    See :mod:`app.ext_net_config`.
     """
     name = _slices._resolve_slice_name(slice_name)
     _require_submitted(name)
@@ -359,7 +373,7 @@ async def configure_public_ips(
                 status_code=409,
                 detail=f"Network '{net_name}' has no usable subnet ({subnet_raw or 'none'})",
             )
-        ip_cmd = "ip -6" if family == "ipv6" else "ip -4"
+        subnet_net = str(ipaddress.ip_network(subnet_raw, strict=False))
 
         ifaces = _slices._network_interfaces_for_runtime(net)
         # An interface already holding a granted address keeps it.
@@ -404,19 +418,42 @@ async def configure_public_ips(
             if not _DEVICE_RE.match(dev):
                 result["skipped"].append({**base, "reason": "unexpected-device-name"})
                 continue
-            qdev = shlex.quote(dev)
-            cmd = (
-                f"sudo ip link set dev {qdev} up && "
-                f"sudo {ip_cmd} addr replace {ip_addr}/{prefixlen} dev {qdev}"
+            route_dests = routes if gateway else []
+            cmd = ext_net_config.build_script(
+                family=family,
+                dev=dev,
+                address=ip_addr,
+                prefixlen=prefixlen,
+                subnet=subnet_net,
+                gateway=gateway or "",
+                want_default="default" in route_dests,
+                extra_routes=[d for d in route_dests if d != "default"],
             )
-            run = _slices._runtime_command(node, cmd, timeout=60)
+            run = _slices._runtime_command(node, cmd, timeout=120)
+            outcome = ext_net_config.parse_markers(str(run.get("stdout", "")))
+            ok = bool(run.get("ok")) and outcome["ok"]
+            error = ""
+            if not ok:
+                error = (
+                    run.get("stderr", "") if not run.get("ok")
+                    else (str(run.get("stderr", "")).strip()
+                          or f"{ip_addr} did not come up on {dev}")
+                )
             result["assignments"].append({
                 **base, "device": dev, "ip": ip_addr, "prefixlen": prefixlen,
-                "ok": bool(run.get("ok")), "error": "" if run.get("ok") else run.get("stderr", ""),
+                "ok": ok, "error": error,
+                "backend": outcome["backend"], "persistent": outcome["persistent"],
+                **({"mgmt_restored": True} if outcome["mgmt_restored"] else {}),
+                **({"warning": (
+                    f"The VM's NetworkManager connection fabric-{dev} could not be "
+                    "re-activated after a failed attempt; its settings are unchanged and "
+                    "it is used again at the next boot. Until then the device keeps "
+                    f"LoomAI's trial connection fabric-{dev}-loomai-new. To switch now: "
+                    f"sudo nmcli c up fabric-{dev} && sudo nmcli c delete fabric-{dev}-loomai-new"
+                )} if outcome["nm_restore_failed"] else {}),
             })
-            if not run.get("ok"):
+            if not ok:
                 result["status"] = "partial"
-                continue
             for dest in routes:
                 if not gateway:
                     result["routes"].append({
@@ -424,29 +461,27 @@ async def configure_public_ips(
                     })
                     result["status"] = "partial"
                     continue
-                if dest == "default":
-                    rcmd = _default_route_command(family, gateway, dev)
-                else:
-                    rcmd = (
-                        f"sudo {ip_cmd} route replace {shlex.quote(dest)} "
-                        f"via {shlex.quote(gateway)} dev {qdev}"
-                    )
-                rrun = _slices._runtime_command(node, rcmd, timeout=60)
-                ok = bool(rrun.get("ok"))
-                error = "" if ok else rrun.get("stderr", "")
-                if ok and "__loomai_default_exists" in str(rrun.get("stdout", "")):
-                    ok = False
-                    error = (
-                        "The VM already has a default route on another interface "
-                        "(usually the management network); it was left in place so "
-                        "SSH keeps working. Add specific destinations instead."
-                    )
-                result["routes"].append({
+                entry: dict[str, Any] = {
                     **base, "device": dev, "destination": dest, "gateway": gateway,
-                    "ok": ok, "error": error,
-                })
-                if not ok:
+                    "ok": ok, "error": "" if ok else "the interface could not be configured",
+                }
+                if ok and dest == "default" and (outcome["no_policy_table"] or outcome["record_failed"]):
+                    entry["ok"] = False
+                    entry["error"] = (
+                        "No unused policy routing table (1000-1999) was left on the VM"
+                        if outcome["no_policy_table"] else
+                        "LoomAI could not record its policy table in "
+                        "/var/lib/loomai/ext-policy-tables on the VM"
+                    ) + ", so the default route was not added; the management route was kept."
                     result["status"] = "partial"
+                elif ok and dest == "default" and outcome["policy_routing"]:
+                    entry["policy_table"] = outcome["policy_table"]
+                    entry["note"] = (
+                        "The VM's default route (management network) was left in place "
+                        f"so SSH keeps working; traffic from {ip_addr} uses the Ext "
+                        f"gateway through policy table {outcome['policy_table']}."
+                    )
+                result["routes"].append(entry)
         if not result["assignments"]:
             result["status"] = "error"
         return result

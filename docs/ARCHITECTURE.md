@@ -132,6 +132,7 @@
 | GET | `/sites/{name}` | Detailed site info with per-component allocation |
 | GET | `/sites/{name}/hosts` | Per-host resource availability |
 | GET | `/links` | Unique backbone links between sites |
+| GET | `/links/paths` | Backbone paths between two sites (`source`, `dest`, optional `bandwidth` in Gbps and ordered `hops`): per-hop capacity and bottleneck from FABlib's link graph; unknown capacity is null. Shown in the network forms |
 | GET | `/resources` | Cores/RAM/disk availability across all sites |
 | GET | `/images` | Available VM OS images |
 | GET | `/component-models` | Available hardware component models |

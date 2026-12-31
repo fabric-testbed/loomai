@@ -8,6 +8,8 @@ import { checkForUpdate } from '../api/client';
 import { assetUrl } from '../utils/assetUrl';
 import type { UpdateInfo } from '../types/fabric';
 import SparklesIcon from './SparklesIcon';
+import ApprovalsTray from './ApprovalsTray';
+import { codingAgentsLocalOnly } from '../utils/codingAgents';
 
 interface AiToolInfo {
   id: string;
@@ -41,6 +43,8 @@ interface TitleBarProps {
   sphereEnabled?: boolean;
   federatedEnabled?: boolean;
   onLaunchAiTool?: (toolId: string) => void;
+  /** Opens a coding agent's terminal in the side console panel, beside the slice views. */
+  onOpenAiToolBeside?: (toolId: string, label: string) => void;
   hasToken?: boolean;
   tokenExpired?: boolean;
   userEmail?: string;
@@ -149,7 +153,7 @@ function ViewIcon({ icon, size = 12, dark }: { icon: string; size?: number; dark
   return <>{icon}</>;
 }
 
-export default React.memo(function TitleBar({ dark, currentView, onToggleDark, onViewChange, onOpenSettings, onOpenHelp, onStartTour, onOpenPrivacy, onOpenFacilitySettings, onGoHome, onAskLoomAI, assistantOpen, aiTools, selectedAiTool, onLaunchAiTool, chameleonEnabled, sphereEnabled, federatedEnabled, hasToken, tokenExpired, userEmail, userName, onLogout }: TitleBarProps) {
+export default React.memo(function TitleBar({ dark, currentView, onToggleDark, onViewChange, onOpenSettings, onOpenHelp, onStartTour, onOpenPrivacy, onOpenFacilitySettings, onGoHome, onAskLoomAI, assistantOpen, aiTools, selectedAiTool, onLaunchAiTool, onOpenAiToolBeside, chameleonEnabled, sphereEnabled, federatedEnabled, hasToken, tokenExpired, userEmail, userName, onLogout }: TitleBarProps) {
   const isHubMode = typeof window !== 'undefined' && !!(window as any).__LOOMAI_BASE_PATH;
   const [facilitiesOpen, setFacilitiesOpen] = useState(false);
   const [aiMenuOpen, setAiMenuOpen] = useState(false);
@@ -177,10 +181,12 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
   const federatedEntries = enabledFacilities.filter((f) => f.group === 'federated');
   const activeFacility = FACILITIES.find((f) => f.key === currentView);
 
-  // On the hosted hub only the LoomAI assistant runs; the coding agents are
-  // folded into one "run LoomAI locally" note (PR #145).
-  const menuAiTools = (aiTools || []).filter((tool) => !isHubMode || tool.id === 'loomai');
-  const localOnlyTools = isHubMode ? (aiTools || []).filter((tool) => tool.id !== 'loomai') : [];
+  // On the hosted hub without the credential boundary only the LoomAI
+  // assistant runs; the coding agents are folded into one "run LoomAI locally"
+  // note (PR #145). Behind the boundary they are offered as locally.
+  const agentsLocalOnly = codingAgentsLocalOnly();
+  const menuAiTools = (aiTools || []).filter((tool) => !agentsLocalOnly || tool.id === 'loomai');
+  const localOnlyTools = agentsLocalOnly ? (aiTools || []).filter((tool) => tool.id !== 'loomai') : [];
 
   // Check for updates on mount
   useEffect(() => {
@@ -497,7 +503,8 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
               <div className="title-menu-heading" aria-hidden="true">AI tools</div>
               {menuAiTools.map((tool) => {
                 const active = currentView === 'ai' && selectedAiTool === tool.id;
-                return (
+                const besideAvailable = tool.id !== 'loomai' && !!onOpenAiToolBeside;
+                const item = (
                   <button
                     key={tool.id}
                     type="button"
@@ -514,6 +521,23 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
                       {tool.id === 'claude' ? 'Paid' : 'Free'}
                     </span>
                   </button>
+                );
+                if (!besideAvailable) return item;
+                return (
+                  <div key={tool.id} className="title-ai-menu-row">
+                    {item}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="title-pill-option title-ai-beside"
+                      data-testid={`titlebar-ai-beside-${tool.id}`}
+                      title={`Open ${tool.name} beside your slices`}
+                      aria-label={`Open ${tool.name} beside your slices`}
+                      onClick={() => { onOpenAiToolBeside?.(tool.id, tool.name); setAiMenuOpen(false); }}
+                    >
+                      {'◫'}
+                    </button>
+                  </div>
                 );
               })}
               {localOnlyTools.length > 0 && (
@@ -534,6 +558,9 @@ export default React.memo(function TitleBar({ dark, currentView, onToggleDark, o
             </div>
           )}
         </div>
+
+        {/* Agent calls waiting for the user's approval, from any surface; hidden when none */}
+        <ApprovalsTray />
 
         {/* User pill -- opens a dropdown with Settings / Help / Theme / Sign out.
             The token status stays visible on the pill; name and email move

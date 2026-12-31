@@ -49,6 +49,8 @@ class MCPServer:
     builtin: bool = True
     # stdio only
     command: tuple[str, ...] = field(default_factory=tuple)
+    # Environment a stdio server needs, whatever directory the harness starts it from
+    env: tuple[tuple[str, str], ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -65,6 +67,7 @@ class MCPServer:
             "topics": list(self.topics),
             "builtin": self.builtin,
             "command": list(self.command),
+            "env": dict(self.env),
         }
 
 
@@ -138,6 +141,8 @@ LOOMAI_HARNESS = MCPServer(
     harness=True,
     loomai=False,
     command=("python3", "-m", "app.harness_mcp_server"),
+    # Harnesses start it from the workspace, where `app` is not importable.
+    env=(("PYTHONPATH", "/app"), ("LOOMAI_URL", "http://127.0.0.1:8000")),
 )
 
 BUILTIN_SERVERS: tuple[MCPServer, ...] = (

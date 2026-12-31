@@ -467,7 +467,11 @@ test.describe('backend contract', () => {
     const graphText = JSON.stringify(graph);
     expect(graphText).toContain('contract-fabric-slice');
     expect(graphText).toContain('chi-contract-slice');
-    expect(graphText).toContain('conn-contract-fabnetv4');
+    // Both members already reach FABNetv4, so the connection is drawn through
+    // the shared FABRIC Internet node, not as its own edge.
+    const edgeClasses = (graph.edges as Array<{ classes?: string }>).map(e => e.classes || '');
+    expect(graphText).toContain('shared:fabnet-internet-v4');
+    expect(edgeClasses.filter(c => c.includes('edge-fabnet-internet'))).toHaveLength(2);
   });
 
   test('covers federated Facility Port L2 connection plans with seeded provider slices', async ({ request }) => {
@@ -551,7 +555,11 @@ test.describe('backend contract', () => {
     )).json();
     const graphText = JSON.stringify(graph);
     expect(graphText).toContain('conn-contract-fp-l2');
-    expect(graphText).toContain('Facility Port L2');
+    // The stitch is drawn through a shared facility port node.
+    expect(graphText).toContain('shared:facility-port-l2:contract-fp:vlan-3101');
+    const fpEdges = (graph.edges as Array<{ classes?: string }>)
+      .filter(e => (e.classes || '').includes('edge-facility-port-l2'));
+    expect(fpEdges).toHaveLength(4);
     expect(graphText).toContain('VLAN 3101');
   });
 
@@ -697,13 +705,17 @@ test.describe('backend contract', () => {
       await request.get(`${backendBaseUrl}/api/files/content?path=missing-contract-file.txt`),
       404,
     )).json();
-    expect(missingFile.detail).toBe('File not found');
+    expect(missingFile.detail).toMatchObject({
+      error: 'FILE_NOT_FOUND',
+      path: 'missing-contract-file.txt',
+    });
+    expect(missingFile.detail.detail).toContain('not found');
 
     const traversal = await (await expectStatus(
       await request.get(`${backendBaseUrl}/api/files?path=../../etc`),
       400,
     )).json();
-    expect(traversal.detail).toContain('Path traversal');
+    expect(traversal.detail.error).toBe('FILE_PATH_INVALID');
 
     const missingProviderBase = await (await expectOk(
       await request.post(`${backendBaseUrl}/api/settings/test-custom-provider`, {

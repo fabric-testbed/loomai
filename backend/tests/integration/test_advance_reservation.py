@@ -75,7 +75,8 @@ def test_submit_without_start_is_unchanged(client, mock_fablib):
 def test_check_availability_searches_the_requested_window(client, mock_fablib):
     sid, _ = _create_draft_with_node(client, "find-windows")
     starts = [_iso(datetime.now(timezone.utc) + timedelta(days=d)) for d in (2, 4)]
-    mock_fablib.find_resource_slot = MagicMock(return_value={"slots": [{"start": s} for s in starts]})
+    mock_fablib.find_resource_slot = MagicMock(return_value={
+        "windows": [{"start": s, "end": s} for s in starts], "total": len(starts)})
     resp = client.post(f"/api/slices/{sid}/check-availability",
                        json={"duration_hours": 72, "days": 14, "max_results": 5})
     assert resp.status_code == 200, resp.text
@@ -89,9 +90,25 @@ def test_check_availability_searches_the_requested_window(client, mock_fablib):
 
 def test_check_availability_defaults_are_unchanged(client, mock_fablib):
     sid, _ = _create_draft_with_node(client, "find-default")
-    mock_fablib.find_resource_slot = MagicMock(return_value={"slots": []})
+    mock_fablib.find_resource_slot = MagicMock(return_value={"windows": [], "total": 0})
     resp = client.post(f"/api/slices/{sid}/check-availability")
     assert resp.status_code == 200
     kwargs = mock_fablib.find_resource_slot.call_args.kwargs
     assert kwargs["duration"] == 24 and kwargs["max_results"] == 3
     assert resp.json()["message"] == "No availability found in the next 7 days"
+
+
+def test_check_availability_reads_fabric_windows_shape(client, mock_fablib):
+    """FABRIC returns ``windows``; a result without ``slots`` must still list them."""
+    sid, _ = _create_draft_with_node(client, "find-real-shape")
+    start = _iso(datetime.now(timezone.utc) + timedelta(days=9))
+    mock_fablib.find_resource_slot = MagicMock(return_value={
+        "windows": [{"start": start, "end": start}], "total": 1,
+        "search_start": "x", "search_end": "y", "duration_hours": 24,
+    })
+    resp = client.post(f"/api/slices/{sid}/check-availability", json={"days": 14})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert [s["start"] for s in body["slots"]] == [start]
+    assert body["next_slot"]["start"] == start
+    assert body["message"].startswith("Earliest availability")

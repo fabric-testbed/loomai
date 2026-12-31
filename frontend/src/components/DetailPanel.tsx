@@ -589,6 +589,8 @@ function LinkTabbedDetail({
 }) {
   const [tab, setTab] = useState<'resources' | 'metrics'>('resources');
   const elementKey = `${data.site_a}-${data.site_b}`;
+  const pairCapacity = parseLinkCapacity(data);
+  const linkCapacities = parsePhysicalLinkCapacities(data.links_json);
 
   useEffect(() => { setTab('resources'); }, [elementKey]);
 
@@ -598,11 +600,13 @@ function LinkTabbedDetail({
         <button className={tab === 'resources' ? 'active' : ''} onClick={() => setTab('resources')}>Info</button>
         <button className={tab === 'metrics' ? 'active' : ''} onClick={() => setTab('metrics')}>Metrics</button>
       </div>
-      {tab === 'resources' && <LinkResourcesTab data={data} />}
+      {tab === 'resources' && <LinkResourcesTab data={data} pairCapacity={pairCapacity} linkCapacities={linkCapacities} />}
       {tab === 'metrics' && (
         <LinkMetricsTab
           siteA={data.site_a}
           siteB={data.site_b}
+          pairCapacity={pairCapacity}
+          linkCapacities={linkCapacities}
           metrics={metrics}
           metricsRefreshRate={metricsRefreshRate}
           onMetricsRefreshRateChange={onMetricsRefreshRateChange}
@@ -614,21 +618,38 @@ function LinkTabbedDetail({
   );
 }
 
-function LinkResourcesTab({ data }: { data: Record<string, string> }) {
+function LinkResourcesTab({
+  data,
+  pairCapacity,
+  linkCapacities,
+}: {
+  data: Record<string, string>;
+  pairCapacity: LinkCapacitySummary;
+  linkCapacities: PhysicalLinkCapacity[];
+}) {
   return (
-    <PropTable rows={[
-      ['Name', data.name],
-      ['From', data.site_a],
-      ['To', data.site_b],
-    ]} />
+    <>
+      <PropTable rows={[
+        ['Name', data.name],
+        ['From', data.site_a],
+        ['To', data.site_b],
+        ['Layer', data.layer || '—'],
+        ['Capacity', formatOptionalGbps(pairCapacity.bandwidth)],
+        ['Available', formatOptionalGbps(pairCapacity.availableBandwidth)],
+        ['Allocated', formatOptionalGbps(pairCapacity.allocatedBandwidth)],
+      ]} />
+      <LinkCapacityTable links={linkCapacities} />
+    </>
   );
 }
 
 function LinkMetricsTab({
-  siteA, siteB, metrics, metricsRefreshRate, onMetricsRefreshRateChange, onRefreshMetrics, metricsLoading,
+  siteA, siteB, pairCapacity, linkCapacities, metrics, metricsRefreshRate, onMetricsRefreshRateChange, onRefreshMetrics, metricsLoading,
 }: {
   siteA: string;
   siteB: string;
+  pairCapacity: LinkCapacitySummary;
+  linkCapacities: PhysicalLinkCapacity[];
   metrics: LinkMetrics | null;
   metricsRefreshRate: number;
   onMetricsRefreshRateChange: (rate: number) => void;
@@ -638,6 +659,7 @@ function LinkMetricsTab({
   if (!metrics) {
     return (
       <>
+        <LinkCapacityTable links={linkCapacities} />
         <MetricsControls
           metricsRefreshRate={metricsRefreshRate}
           onMetricsRefreshRateChange={onMetricsRefreshRateChange}
@@ -654,6 +676,13 @@ function LinkMetricsTab({
 
   return (
     <>
+      <PropTable rows={[
+        ['Capacity', formatOptionalGbps(pairCapacity.bandwidth)],
+        ['Available', formatOptionalGbps(pairCapacity.availableBandwidth)],
+        ['Allocated', formatOptionalGbps(pairCapacity.allocatedBandwidth)],
+        ['Min Available (Single Link)', formatOptionalGbps(pairCapacity.minAvailableBandwidth)],
+      ]} />
+      <LinkCapacityTable links={linkCapacities} />
       <MetricsControls
         metricsRefreshRate={metricsRefreshRate}
         onMetricsRefreshRateChange={onMetricsRefreshRateChange}
@@ -682,7 +711,98 @@ function LinkMetricsTab({
   );
 }
 
+type LinkCapacitySummary = {
+  bandwidth: number | null;
+  availableBandwidth: number | null;
+  allocatedBandwidth: number | null;
+  minAvailableBandwidth: number | null;
+};
+
+type PhysicalLinkCapacity = {
+  name: string;
+  ports: string;
+  bandwidth: number | null;
+  availableBandwidth: number | null;
+  allocatedBandwidth: number | null;
+  reservableBandwidth: number | null;
+};
+
+function LinkCapacityTable({ links }: { links: PhysicalLinkCapacity[] }) {
+  if (links.length === 0) {
+    return null;
+  }
+  return (
+    <>
+      <div className="section-title">Link Capacity</div>
+      <table>
+        <thead>
+          <tr><th>Link</th><th>Ports</th><th>Capacity</th><th>Available</th><th>Allocated</th><th title="What one new reservation can get on this link; — when unknown">Usable</th></tr>
+        </thead>
+        <tbody>
+          {links.map((link) => (
+            <tr key={`${link.name}-${link.ports}`}>
+              <td>{link.name}</td>
+              <td>{link.ports}</td>
+              <td>{formatOptionalGbps(link.bandwidth)}</td>
+              <td>{formatOptionalGbps(link.availableBandwidth)}</td>
+              <td>{formatOptionalGbps(link.allocatedBandwidth)}</td>
+              <td>{formatOptionalGbps(link.reservableBandwidth)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </>
+  );
+}
+
+function parseLinkCapacity(data: Record<string, string>): LinkCapacitySummary {
+  return {
+    bandwidth: parseOptionalNumber(data.bandwidth),
+    availableBandwidth: parseOptionalNumber(data.available_bandwidth),
+    allocatedBandwidth: parseOptionalNumber(data.allocated_bandwidth),
+    minAvailableBandwidth: parseOptionalNumber(data.min_available_bandwidth),
+  };
+}
+
+function parsePhysicalLinkCapacities(rawJson: string | undefined): PhysicalLinkCapacity[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((entry: unknown, idx) => {
+      const item = (entry && typeof entry === 'object') ? (entry as Record<string, unknown>) : {};
+      const endpoints = Array.isArray(item.endpoints) ? item.endpoints : [];
+      const ports = endpoints
+        .map((endpoint: unknown) => (endpoint && typeof endpoint === 'object') ? (endpoint as Record<string, unknown>).port : null)
+        .filter((port: unknown): port is string => typeof port === 'string' && port.length > 0)
+        .join(' ↔ ');
+      return {
+        name: (typeof item.name === 'string' && item.name.length > 0) ? item.name : `Link ${idx + 1}`,
+        ports: ports || '—',
+        bandwidth: parseOptionalNumber(item.bandwidth as string | number | null | undefined),
+        availableBandwidth: parseOptionalNumber(item.available_bandwidth as string | number | null | undefined),
+        allocatedBandwidth: parseOptionalNumber(item.allocated_bandwidth as string | number | null | undefined),
+        reservableBandwidth: parseOptionalNumber(item.reservable_bandwidth as string | number | null | undefined),
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
 /* ============ Helpers ============ */
+
+function parseOptionalNumber(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  const parsed = Number.parseFloat(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function formatOptionalGbps(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return '—';
+  return `${value} Gbps`;
+}
 
 function formatBits(value: string): string {
   const bits = parseFloat(value);

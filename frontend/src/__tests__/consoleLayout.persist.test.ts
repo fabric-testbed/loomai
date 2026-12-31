@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from 'vitest';
 import {
-  isValidLayout, reserveNodeIds, loadPersistedLayout, nextNodeId,
+  isValidLayout, reserveNodeIds, loadPersistedLayout, nextNodeId, addTabToFirstLeaf,
   type LayoutNode, type LeafNode,
 } from '../utils/consoleLayout';
 
@@ -72,5 +72,15 @@ describe('loadPersistedLayout', () => {
     localStorage.setItem('fabric-console-layout-bottom', JSON.stringify({ type: 'leaf', id: 5 }));
     const tree = loadPersistedLayout('bottom', ['errors']) as LeafNode;
     expect(tree.tabIds).toEqual(['errors']);
+  });
+});
+
+describe('addTabToFirstLeaf', () => {
+  it('keeps the active tab unless asked to activate the new one', () => {
+    const base = leaf('node-1', ['errors']);
+    expect((addTabToFirstLeaf(base, 'ai-tool-opencode') as LeafNode).activeTabId).toBe('errors');
+    const added = addTabToFirstLeaf(base, 'ai-tool-opencode', true) as LeafNode;
+    expect(added.tabIds).toEqual(['errors', 'ai-tool-opencode']);
+    expect(added.activeTabId).toBe('ai-tool-opencode');
   });
 });

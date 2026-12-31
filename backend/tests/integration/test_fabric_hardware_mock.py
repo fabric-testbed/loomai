@@ -134,7 +134,7 @@ class TestMultiSiteL2PTPMock:
         for site, i in [("TACC", 1), ("STAR", 2)]:
             client.post("/api/slices/mock-l2ptp/nodes", json={
                 "name": f"node{i}", "site": site,
-                "components": [{"model": "NIC_Basic", "name": f"nic{i}"}],
+                "components": [{"model": "NIC_ConnectX_6", "name": f"nic{i}"}],
             })
         resp = client.get("/api/slices/mock-l2ptp")
         ifaces = [iface["name"]

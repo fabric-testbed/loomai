@@ -780,6 +780,7 @@ async def get_projects():
         if token_data and token_data.get("refresh_token"):
             # A refresh token is on file but was never turned into a token:
             # the exchange for the configured project failed at startup.
+            from app import settings_manager
             from app.token_errors import no_token_message
             raise HTTPException(status_code=400, detail=no_token_message(settings_manager.get_project_id()))
         raise HTTPException(status_code=400, detail="No token available. Upload or login first.")
@@ -1179,6 +1180,133 @@ def _save_fabric_llm_key(api_key: str, key_name: str = "", expires_at: str = "")
     settings["ai"]["fabric_api_key_expires"] = expires_at
     settings_manager.save_settings(settings)
     settings_manager.apply_env_vars(settings)
+
+
+_KEY_ENV_LINE = re.compile(r"^(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*[=:]\s*(.*)$")
+
+
+def normalize_api_key(raw: str) -> str:
+    """The key itself from what a person pasted, or ValueError saying what is wrong.
+
+    Copied keys often carry surrounding spaces or a newline, quotes, a
+    ``Bearer`` prefix, or a whole ``NAME=value`` / ``export NAME=value`` line
+    from an rc file; those are removed. Whitespace inside the key, the
+    settings mask, or anything that is not printable ASCII is refused rather
+    than stored to fail later.
+    """
+    key = (raw or "").strip()
+    m = _KEY_ENV_LINE.match(key)
+    if m and not key.lower().startswith("bearer"):
+        key = m.group(1).strip()
+    key = key.strip("\"'`").strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if not key:
+        raise ValueError("Paste a key first.")
+    if key == _SECRET_MASK or set(key) <= {"*", "\u2022"}:
+        raise ValueError("That is the hidden placeholder, not a key: paste the key itself.")
+    if any(c.isspace() for c in key):
+        raise ValueError("The key has spaces or line breaks inside it: paste only the key.")
+    if not all(33 <= ord(c) <= 126 for c in key):
+        raise ValueError("The key has characters an API key does not have: paste only the key.")
+    if not 8 <= len(key) <= 4096:
+        raise ValueError("That is too short or too long to be an API key.")
+    return key
+
+
+_AI_KEY_PROVIDERS = {
+    # provider: (label, server URL getter, settings field)
+    "fabric": ("FABRIC AI", "get_ai_server_url", "fabric_api_key"),
+    "nrp": ("NRP", "get_nrp_server_url", "nrp_api_key"),
+}
+
+
+async def _probe_ai_key(provider: str, api_key: str) -> dict:
+    """Ask the provider's /v1/models with *api_key*: ok, a message, and the model count."""
+    from app import settings_manager
+    label, url_getter, _ = _AI_KEY_PROVIDERS[provider]
+    url = (getattr(settings_manager, url_getter)() or "").rstrip("/")
+    if not url:
+        return {"ok": False, "message": f"{label} server URL is not configured"}
+    try:
+        t0 = time.time()
+        resp = await fabric_client.get(f"{url}/v1/models", headers={"Authorization": f"Bearer {api_key}"},
+                                       timeout=10)
+        latency = int((time.time() - t0) * 1000)
+    except Exception as e:
+        return {"ok": False, "message": f"Could not reach the {label} server: {e}"}
+    if resp.status_code in (401, 403):
+        return {"ok": False, "message": f"The {label} server rejected this key ({resp.status_code})",
+                "latency_ms": latency}
+    if resp.status_code != 200:
+        return {"ok": False, "message": f"The {label} server returned {resp.status_code}", "latency_ms": latency}
+    try:
+        count = len(resp.json().get("data", []))
+    except Exception:
+        count = 0
+    return {"ok": True, "message": f"Key accepted ({count} models)", "latency_ms": latency, "model_count": count}
+
+
+class AiKeyBody(BaseModel):
+    api_key: str = ""
+    # Store even when the provider cannot be reached (not when it rejects the key)
+    force: bool = False
+
+
+def _store_ai_key(provider: str, api_key: str) -> None:
+    from app import settings_manager
+    _, _, field = _AI_KEY_PROVIDERS[provider]
+    settings = settings_manager.load_settings()
+    if settings["ai"].get(field, "") != api_key and provider == "fabric":
+        # A pasted or removed key is not the one LoomAI created: drop that key's name and expiry
+        settings["ai"]["fabric_api_key_name"] = ""
+        settings["ai"]["fabric_api_key_expires"] = ""
+    settings["ai"][field] = api_key
+    settings_manager.save_settings(settings)
+    settings_manager.apply_env_vars(settings)
+
+
+def _after_ai_key_change(background_tasks: BackgroundTasks) -> None:
+    from app.routes.ai_terminal import propagate_ai_configs, refresh_live_ai_tools
+    background_tasks.add_task(propagate_ai_configs)
+    background_tasks.add_task(refresh_live_ai_tools)
+
+
+@router.put("/api/config/ai-key/{provider}")
+async def save_ai_key(provider: str, body: AiKeyBody, background_tasks: BackgroundTasks):
+    """Check a pasted model API key with its provider, then store it.
+
+    The key is cleaned of what copying adds (:func:`normalize_api_key`) and
+    tried against the provider's ``/v1/models``; a key the provider rejects
+    is not stored. On success the AI tools are re-synced and running ones
+    restarted, as for a created key.
+    """
+    if provider not in _AI_KEY_PROVIDERS:
+        raise HTTPException(status_code=404, detail=f"Unknown provider {provider!r}")
+    try:
+        key = normalize_api_key(body.api_key)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    probe = await _probe_ai_key(provider, key)
+    rejected = "rejected" in probe["message"]
+    if not probe["ok"] and (rejected or not body.force):
+        raise HTTPException(status_code=400, detail=probe["message"] + ("" if rejected else
+                            "; the key was not saved (save anyway to store it unchecked)"))
+    _store_ai_key(provider, key)
+    _after_ai_key_change(background_tasks)
+    message = probe["message"] if probe["ok"] else "Saved without checking: " + probe["message"]
+    return {"status": "ok", "saved": True, "checked": probe["ok"], "message": message,
+            "model_count": probe.get("model_count")}
+
+
+@router.delete("/api/config/ai-key/{provider}")
+async def remove_ai_key(provider: str, background_tasks: BackgroundTasks):
+    """Remove a stored model API key. A key LoomAI created stays valid at the Credential Manager."""
+    if provider not in _AI_KEY_PROVIDERS:
+        raise HTTPException(status_code=404, detail=f"Unknown provider {provider!r}")
+    _store_ai_key(provider, "")
+    _after_ai_key_change(background_tasks)
+    return {"status": "ok", "removed": True}
 
 
 def _delete_replaced_llm_key(id_token: str, old_key_name: str) -> None:
@@ -1678,6 +1806,12 @@ async def list_user_projects():
     except RuntimeError:
         raise HTTPException(status_code=400, detail="FABRIC is not configured yet.")
     except Exception as e:
+        # No usable FABRIC token is the user's to fix (sign in again, pick a project), not a server error
+        from app.token_errors import explain_token_failure
+        message = explain_token_failure(e, current_id or "")
+        if message:
+            logger.warning("Projects unavailable: no usable FABRIC token")
+            raise HTTPException(status_code=400, detail=message)
         logger.warning("Failed to query projects from Core API: %s", e)
         raise HTTPException(status_code=500, detail=f"Failed to query projects: {e}")
 
@@ -2053,6 +2187,44 @@ def _resync_harnesses_after_approval_change() -> None:
         logger.warning("Harness re-sync after command-approval change failed", exc_info=True)
 
 
+#: Settings that are guardrails on the agent: the user changes them, an agent cannot
+GUARDRAIL_SETTINGS = (
+    ("ai", "assistant", "gate_enforcing"),
+    ("ai", "assistant", "mode"),
+    ("ai", "record"),
+    ("fabric", "agent_tokens"),
+)
+
+
+def _setting_at(settings: dict, path: tuple) -> object:
+    node: object = settings
+    for key in path:
+        if not isinstance(node, dict):
+            return None
+        node = node.get(key)
+    return node
+
+
+def _refuse_agent_guardrail_change(old: dict, new: dict) -> None:
+    """403 when an agent-marked request would change a guardrail setting.
+
+    The marker is self-declared (``app.request_actor``), so this stops an agent
+    that follows the rules, not one that forges requests; that needs the
+    credential boundary (WARP phase 3).
+    """
+    from app.request_actor import is_agent_request
+    if not is_agent_request():
+        return
+    changed = [".".join(p) for p in GUARDRAIL_SETTINGS if _setting_at(old, p) != _setting_at(new, p)]
+    if changed:
+        logger.warning("Refused an agent's change to guardrail settings: %s", ", ".join(changed))
+        raise HTTPException(status_code=403, detail={
+            "code": "agent_cannot_change_guardrails",
+            "message": f"These settings are changed by the user in the LoomAI window, not by an agent: "
+                       f"{', '.join(changed)}.",
+        })
+
+
 @router.put("/api/settings")
 def put_settings(body: dict, background_tasks: BackgroundTasks):
     """Merge settings updates, regenerate derived files, reset FABlib.
@@ -2080,6 +2252,7 @@ def put_settings(body: dict, background_tasks: BackgroundTasks):
     # loaded settings before the user answered must not flip the answer back.
     body = settings_manager.strip_consent_keys(body)
     merged_settings = settings_manager.merge_settings_update(old_settings, body)
+    _refuse_agent_guardrail_change(old_settings, merged_settings)
     try:
         settings_manager.save_settings(merged_settings)
     except Exception as exc:
@@ -2895,13 +3068,21 @@ async def test_setting(setting_name: str, request: Request):
             status_code=404,
             detail=f"Unknown setting '{setting_name}'. Valid: {', '.join(_SETTING_TESTS.keys())}",
         )
-    if setting_name == "project":
+    if setting_name in ("project", "ai_server", "nrp_server"):
         try:
             body = await request.json()
         except Exception:
             body = {}
-        project_id = (body or {}).get("project_id") or None
-        return await test_fn(project_id=project_id)
+        body = body if isinstance(body, dict) else {}
+        if setting_name == "project":
+            return await test_fn(project_id=body.get("project_id") or None)
+        if body.get("api_key"):
+            # Test the key in the field, before it is saved
+            try:
+                key = normalize_api_key(str(body["api_key"]))
+            except ValueError as e:
+                return {"ok": False, "message": str(e)}
+            return await _probe_ai_key("fabric" if setting_name == "ai_server" else "nrp", key)
     return await test_fn()
 
 

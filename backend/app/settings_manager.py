@@ -389,6 +389,19 @@ def get_settings_path() -> str:
 # ---------------------------------------------------------------------------
 
 
+def _env_host(name: str, default: str) -> str:
+    """A FABRIC host from the environment as a bare host name, or ``default``.
+
+    Accepts ``https://host/`` too: older hubs passed the scheme.
+    """
+    value = os.environ.get(name, "").strip()
+    for scheme in ("https://", "http://"):
+        if value.lower().startswith(scheme):
+            value = value[len(scheme):]
+    value = value.rstrip("/")
+    return value or default
+
+
 def get_default_settings() -> dict:
     """Return a fresh copy of the full default settings dict."""
     storage_dir = get_storage_dir()
@@ -419,17 +432,27 @@ def get_default_settings() -> dict:
                 # to intentionally disable the backend cap.
                 "max_lease_hours": 6,
             },
+            # Run agents' Orchestrator calls under an agent token from the
+            # Credential Manager, limited to slices agents created (WARP phase
+            # 2; app.agent_tokens). Off until the Credential Manager in use
+            # offers /tokens/create_agent; when on, an agent call that cannot
+            # get an agent token fails.
+            "agent_tokens": {
+                "enabled": False,
+            },
             # Also list the slices other members created in the current
             # project. They are read-only in LoomAI: viewable, and reachable
             # over SSH/tunnels when the owner has authorized your slice key
             # on the VM, but never modified, renewed or deleted from here.
             "show_project_slices": False,
+            # A hub-spawned pod is given the environment's hosts (a test hub
+            # may point at beta); new settings start from them.
             "hosts": {
-                "credmgr": "cm.fabric-testbed.net",
-                "orchestrator": "orchestrator.fabric-testbed.net",
-                "core_api": "uis.fabric-testbed.net",
-                "bastion": "bastion.fabric-testbed.net",
-                "artifact_manager": "artifacts.fabric-testbed.net",
+                "credmgr": _env_host("FABRIC_CREDMGR_HOST", "cm.fabric-testbed.net"),
+                "orchestrator": _env_host("FABRIC_ORCHESTRATOR_HOST", "orchestrator.fabric-testbed.net"),
+                "core_api": _env_host("FABRIC_CORE_API_HOST", "uis.fabric-testbed.net"),
+                "bastion": _env_host("FABRIC_BASTION_HOST", "bastion.fabric-testbed.net"),
+                "artifact_manager": _env_host("FABRIC_AM_HOST", "artifacts.fabric-testbed.net"),
             },
             "logging": {"level": "INFO"},
             "avoid_sites": [],
@@ -497,6 +520,15 @@ def get_default_settings() -> dict:
                 # Deployment-plan feature flags. These are now default-on for
                 # the assistant parity build; explicit saved False overrides
                 # remain authoritative.
+                # How much the assistant does without asking: "guide", "ask"
+                # or "handle" (app/policy/levels.yaml). The gate records its
+                # decision per tool call from this; it does not enforce it yet.
+                "mode": "ask",
+                # Show every tool call's explanation (what, why, code, what to
+                # check). Guide me always does; the panel's switch sets this.
+                "explain_steps": False,
+                # Set once the user has answered the one-time Guide me offer.
+                "guide_offered": False,
                 "strict_fabric_query_contract": True,
                 "final_answer_retry": True,
                 "final_answer_retry_scope": "all",  # "all" or "useful_tier"

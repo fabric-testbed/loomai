@@ -163,6 +163,10 @@
   flex-shrink: 0;
 }
 
+.geo-legend-line-dashed {
+  background: repeating-linear-gradient(90deg, currentColor 0 6px, transparent 6px 10px);
+}
+
 /* Dark mode adjustments for legend */
 [data-theme="dark"] .geo-legend,
 .dark .geo-legend {

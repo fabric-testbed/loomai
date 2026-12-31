@@ -299,7 +299,7 @@ class TestChatStream:
             "content": "Continue from that slice and verify vm1 to vm2 ping.",
         })
 
-        async def fake_execute_tool(name, arguments, request=None):
+        async def fake_execute_tool(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{
                     "name": "bench-c2",
@@ -366,7 +366,7 @@ class TestChatStream:
             {"role": "user", "content": "Continue with that same slice."},
         ]
 
-        async def fake_execute_tool(name, arguments, request=None):
+        async def fake_execute_tool(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{
                     "name": "bench-nrp",
@@ -433,7 +433,7 @@ class TestChatStream:
             tool_loop={"no_progress_limit": 3},
         )
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "create_slice":
                 return json.dumps({
                     "status": "created",
@@ -489,7 +489,7 @@ class TestChatStream:
             capability_profiles_enabled=True,
         )
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{
                     "name": "bench-bridge",
@@ -550,7 +550,7 @@ class TestChatStream:
             capability_profiles_enabled=True,
         )
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{"name": "bench-old", "state": "StableOK", "nodes": 1}])
             if name == "get_slice":
@@ -608,7 +608,7 @@ class TestChatStream:
             capability_profiles_enabled=True,
         )
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{"name": "bench-old", "state": "StableOK", "nodes": 1}])
             if name == "get_slice":
@@ -663,7 +663,7 @@ class TestChatStream:
         assert create_calls[-1].args[1]["name"] == "bench-new"
 
     def test_duplicate_slice_guard_is_weak_model_only(self, client):
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "get_slice":
@@ -728,7 +728,7 @@ class TestChatStream:
             capability_profiles_enabled=True,
         )
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return json.dumps([{"name": "bench-old", "state": "Dead", "nodes": 0}])
             if name == "get_slice":
@@ -777,7 +777,7 @@ class TestChatStream:
 
     def test_session_state_marker_is_gated_to_weak_context_management(self, client):
         """Flag-off qwen and flag-on strong profiles should not append the marker."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "create_slice":
                 return json.dumps({
                     "status": "created",
@@ -1067,7 +1067,7 @@ class TestChatStream:
 
     def test_stream_stops_repeated_identical_tool_calls(self, client):
         """Same tool+args with unchanged result should stop after the no-progress limit."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "query_sites":
                 return json.dumps({
                     "sites": [{"name": "RENC", "state": "Active"}],
@@ -1120,7 +1120,7 @@ class TestChatStream:
 
     def test_stream_prepends_verification_output_before_success_claim(self, client):
         """Operational success answers should include real command output evidence."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "configure_networking":
@@ -1180,7 +1180,7 @@ class TestChatStream:
 
     def test_stream_retries_empty_final_after_tool_execution(self, client):
         """Empty visible final answers after tool calls should retry once."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "get_background_run_output":
@@ -1244,7 +1244,7 @@ class TestChatStream:
 
     def test_submit_slice_uses_conversation_level_authorization(self, client):
         """A prior create-and-verify goal should authorize later submit of that draft."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "submit_slice":
@@ -1296,7 +1296,7 @@ class TestChatStream:
 
     def test_authorized_creation_retries_draft_only_answer_to_submit_wait(self, client):
         """Authorized create-and-verify flows should not stop at draft-only answers."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "create_slice":
@@ -1432,7 +1432,7 @@ class TestChatStream:
 
     def test_submit_slice_without_conversation_authorization_is_blocked(self, client):
         """Cold submit attempts still need explicit authorization."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             return "{}"
@@ -1472,7 +1472,7 @@ class TestChatStream:
 
     def test_authorized_over_cap_submit_reaches_backend_for_clamp(self, client):
         """Lease policy clamps in the backend; authorization should not block over-cap intent."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "submit_slice":
@@ -1541,7 +1541,7 @@ class TestChatStream:
 
     def test_delete_slice_without_scoped_confirmation_is_blocked(self, client):
         """Delete remains confirmation-gated for the named slice."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             return "{}"
@@ -1626,7 +1626,7 @@ class TestChatStream:
 
     def test_slice_creation_intent_auto_routes_to_operator_agent(self, client):
         """Slice lifecycle intents should use the built-in operator by default."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "create_slice":
@@ -2441,7 +2441,7 @@ class TestChatStream:
 
     def test_stream_emits_token_expired_event_for_tool_result(self, client):
         """FABRIC token-expiry tool errors should stop with TOKEN_EXPIRED SSE."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             return json.dumps({
@@ -2476,7 +2476,7 @@ class TestChatStream:
 
     def test_stream_emits_ready_event_for_completed_background_job(self, client):
         """A ready get_job_status result should emit a compact ready SSE event."""
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "get_job_status":
@@ -2532,7 +2532,7 @@ class TestChatStream:
         session_id = "conv-c2-persist"
         delete_chat_session(session_id)
 
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             if name == "get_slice":
@@ -2575,8 +2575,17 @@ class TestChatStream:
             for msg in stored["messages"]
         )
 
+        # A 128K window, as production models have: the default 32K profile
+        # for an unknown model leaves little room after the system prompt and
+        # tool schemas (~19K tokens), and trimming would drop the earlier
+        # turns this test checks are resumed.
+        from app import chat_context
+        real_profile = chat_context.get_model_profile
+
         with patch("app.routes.ai_chat._get_ai_api_key", return_value="fake-key"), \
              patch("app.routes.ai_chat.execute_tool", new_callable=AsyncMock, side_effect=fake_execute), \
+             patch("app.chat_context.get_model_profile",
+                   side_effect=lambda model, context_length=None: real_profile(model, context_length=131072)), \
              patch("app.routes.ai_chat.ai_client") as mock_client:
 
             mock_client.post = AsyncMock(return_value=_make_llm_response("The stored state was StableOK."))
@@ -2684,7 +2693,7 @@ class TestConsentRules:
         assistant_consent._pending.clear()
 
     def _run(self, client, messages, tool_name, tool_args, conversation_id=None):
-        async def fake_execute(name, arguments, request=None):
+        async def fake_execute(name, arguments, request=None, **_kwargs):
             if name == "list_slices":
                 return "[]"
             return json.dumps({"status": "ok", "tool": name})

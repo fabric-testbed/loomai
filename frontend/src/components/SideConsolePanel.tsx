@@ -9,6 +9,7 @@ import type { FailureSliceRef } from './FailureExplanationCard';
 import { requestTerminalFocus } from '../utils/terminalStore';
 const LogView = React.lazy(() => import('./LogView'));
 const TerminalHost = React.lazy(() => import('./TerminalHost'));
+const TerminalCompanionView = React.lazy(() => import('./TerminalCompanionView'));
 import {
   type SplitDirection, type SplitNode, type LeafNode, type LayoutNode,
   type DropZone, type DragState, type ConsoleDragData,
@@ -88,7 +89,8 @@ export default React.memo(function SideConsolePanel({
         for (const tabId of added) {
           // Only add if not already in the tree (might have been added by drop handler)
           if (tree && !findLeafByTab(tree, tabId)) {
-            tree = addTabToFirstLeaf(tree, tabId);
+            // A tab sent to this panel is one the person wants to see
+            tree = addTabToFirstLeaf(tree, tabId, true);
           }
         }
         if (!tree) {
@@ -371,6 +373,13 @@ export default React.memo(function SideConsolePanel({
           );
         }
         const term = terminals.find(t => t.id === tabId);
+        if (term?.aiToolId) {
+          return (
+            <div style={{ display: isActive ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
+              <React.Suspense fallback={null}><TerminalCompanionView toolId={term.aiToolId} visible={isActive} compact /></React.Suspense>
+            </div>
+          );
+        }
         if (term) {
           const type = term.sphereXdc ? 'sphere' : term.chameleonInstanceId ? 'chameleon' : 'ssh';
           return (

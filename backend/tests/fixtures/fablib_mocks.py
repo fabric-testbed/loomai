@@ -228,6 +228,8 @@ class MockNetworkService:
         self._interfaces = interfaces or []
         self._subnet = subnet
         self._gateway = gateway
+        self._bandwidth: int | None = None
+        self._route_hops: list[str] | None = None
         for iface in self._interfaces:
             iface._network = self
 
@@ -261,6 +263,65 @@ class MockNetworkService:
 
     def set_gateway(self, gateway: str):
         self._gateway = gateway
+
+    def set_bandwidth(self, bandwidth: int):
+        # Faithful to fablib: the bandwidth lands on the service and only on the
+        # interfaces attached at call time; later interfaces do not inherit it.
+        self._bandwidth = int(bandwidth)
+        for iface in self._interfaces:
+            iface._bandwidth = str(int(bandwidth))
+
+    def get_bandwidth(self) -> int:
+        # Faithful to fablib: 1 when no bandwidth was set.
+        return self._bandwidth if self._bandwidth else 1
+
+    def set_l2_route_hops(self, hops: list[str]):
+        # Faithful to fablib: an empty list is ignored, it does not clear a route.
+        if not hops:
+            return
+        if self._type not in ("L2STS", "L2PTP"):
+            raise ValueError("set_l2_route_hops requires L2STS/L2PTP network")
+        if len(self._interfaces) != 2:
+            raise ValueError(f"set_l2_route_hops requires exactly 2 interfaces (got {len(self._interfaces)})")
+        if any(str(h).upper() == "INVALID" for h in (hops or [])):
+            raise ValueError("invalid requested ERO path")
+        self._route_hops = [str(h).upper() for h in (hops or []) if str(h).strip()]
+        self._type = "L2PTP"
+
+    def get_fim(self):
+        """The FIM view of this network: ``capacities``, ``ero`` and property access.
+
+        As in fablib, bandwidth and route hops are only readable from here.
+        """
+        network = self
+
+        class _Fim:
+            @property
+            def capacities(self):
+                from fim.slivers.capacities_labels import Capacities
+                return Capacities(bw=network._bandwidth) if network._bandwidth else None
+
+            @property
+            def ero(self):
+                if not network._route_hops:
+                    return None
+                from fim.slivers.path_info import ERO, Path
+                path = Path()
+                path.set_symmetric(list(network._route_hops))
+                ero = ERO()
+                ero.set(payload=path)
+                return ero
+
+            def get_property(self, name: str):
+                return self.ero if name == "ero" else None
+
+            def unset_property(self, name: str):
+                # Faithful to FIM: unsetting a property that is not set raises.
+                if name != "ero" or network._route_hops is None:
+                    raise RuntimeError(f"Unable to unset property {name}")
+                network._route_hops = None
+
+        return _Fim()
 
     def delete(self):
         pass
@@ -509,6 +570,7 @@ class MockFablibManager:
         self._slices = {s.get_name(): s for s in (slices or [])}
         self._sites = sites or []
         self._resources = MockResources(self._sites)
+        self.get_resources_calls: list[dict] = []
         self._project_id = "test-project-id"
         self._manager = MockCoreManager(self)
 
@@ -530,7 +592,8 @@ class MockFablibManager:
     def get_slices(self) -> list[MockSlice]:
         return list(self._slices.values())
 
-    def get_resources(self):
+    def get_resources(self, update: bool = False, force_refresh: bool = False, **_kwargs):
+        self.get_resources_calls.append({"update": bool(update), "force_refresh": bool(force_refresh)})
         return self._resources
 
     def get_manager(self):

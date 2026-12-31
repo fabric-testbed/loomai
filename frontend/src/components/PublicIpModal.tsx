@@ -275,8 +275,9 @@ export default function PublicIpModal({ sliceId, networkName, onClose, onSliceCh
             </div>
             <p className="live-ops-hint">
               Puts one granted address on each VM interface of this network ({ifaceCount} interface{ifaceCount === 1 ? '' : 's'})
-              and adds the routes you list through the gateway. “default” is only added when the VM has no default
-              route on another interface, so the management connection is never replaced.
+              and adds the routes you list through the gateway, using NetworkManager or netplan so the settings survive a
+              reboot. The management route is never replaced: when the VM already has a default route, “default” only
+              applies to traffic from the public address (policy routing), so SSH keeps working.
             </p>
             {configError && <div className="live-ops-status error" data-testid="public-ip-configure-error">{configError}</div>}
             {configResult && (
@@ -286,6 +287,13 @@ export default function PublicIpModal({ sliceId, networkName, onClose, onSliceCh
                     <span className={`mark ${a.ok ? 'ok' : 'fail'}`}>{a.ok ? '✓' : '✕'}</span>
                     <span>
                       {a.node}: {a.ip}/{a.prefixlen} on {a.device}
+                      {a.ok && a.backend ? (
+                        <span className="detail">
+                          {' '}({a.persistent ? `${a.backend}, persistent` : 'ip commands, lost on reboot'})
+                        </span>
+                      ) : null}
+                      {a.mgmt_restored ? <span className="detail"> (management route was restored)</span> : null}
+                      {a.warning ? <span className="detail"> ({a.warning})</span> : null}
                       {!a.ok && a.error ? <span className="detail"> ({a.error})</span> : null}
                     </span>
                   </li>
@@ -295,6 +303,9 @@ export default function PublicIpModal({ sliceId, networkName, onClose, onSliceCh
                     <span className={`mark ${r.ok ? 'ok' : 'fail'}`}>{r.ok ? '✓' : '✕'}</span>
                     <span>
                       {r.node}: route {r.destination} via {r.gateway || configResult.gateway}
+                      {r.ok && r.policy_table ? (
+                        <span className="detail" title={r.note}> (for traffic from the public address; management route kept)</span>
+                      ) : null}
                       {!r.ok && r.error ? <span className="detail"> ({r.error})</span> : null}
                     </span>
                   </li>

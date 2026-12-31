@@ -19,8 +19,23 @@ UPLOAD_BODY_DIR="/home/fabric/work/.nginx-client-body"
 # the config's `user www-data` (ignored when nginx isn't root) — can write
 # request bodies here. chmod also self-heals a dir left 0700/www-data by an
 # older build.
-mkdir -p "$UPLOAD_BODY_DIR"
-chmod 1777 "$UPLOAD_BODY_DIR"
+# Run as root on a path in the shared workspace: never follow a link there,
+# and never adopt something another user made (with the agent boundary on,
+# a coding agent's link here would have root chmod its target 1777).
+if [ -L "$UPLOAD_BODY_DIR" ] || { [ -e "$UPLOAD_BODY_DIR" ] && [ "$(stat -c %U "$UPLOAD_BODY_DIR")" != fabric ] \
+        && [ "$(stat -c %U "$UPLOAD_BODY_DIR")" != root ]; }; then
+    rm -rf -- "$UPLOAD_BODY_DIR"
+fi
+if [ ! -d "$UPLOAD_BODY_DIR" ]; then
+    mkdir -- "$UPLOAD_BODY_DIR"     # fails if someone recreated it in between
+    chown fabric:fabric -- "$UPLOAD_BODY_DIR"
+fi
+[ -L "$UPLOAD_BODY_DIR" ] && { echo "ensure-nginx-upload-temp: $UPLOAD_BODY_DIR is a link" >&2; exit 1; }
+if [ "${LOOMAI_AGENT_BOUNDARY:-}" = "1" ]; then
+    chmod 0700 -- "$UPLOAD_BODY_DIR"   # nginx runs as fabric; nobody else needs it
+else
+    chmod 1777 -- "$UPLOAD_BODY_DIR"
+fi
 
 # Do NOT run `nginx -t` or `nginx -s reload` here. This helper runs from the
 # entrypoint as root, *before* supervisor starts nginx. Invoking nginx as root

@@ -87,6 +87,72 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def _agent_denied(resolved: str, storage: str | None = None, root: str | None = None,
+                  *, writable: bool = False) -> bool:
+    """True when this is an agent's request and *resolved* is off limits to it (app.agent_boundary)."""
+    from app.request_actor import is_agent_request
+
+    if not is_agent_request():
+        return False
+    from app.agent_boundary import agent_denied_path
+
+    if storage is None:
+        try:
+            storage = os.path.realpath(_storage_dir())
+        except Exception:
+            storage = ""
+    if root is None:
+        try:
+            from app.settings_manager import get_root_storage_dir
+            root = os.path.realpath(get_root_storage_dir())
+        except Exception:
+            root = storage
+    # The bundled install dir stays readable (default artifacts, scripts)
+    if writable:
+        return agent_denied_path(resolved, [storage, root], writable=True)
+    return agent_denied_path(resolved, [storage, root]) and not _under(resolved, os.path.realpath(_APP_ROOT))
+
+
+def _agent_denied_for(resolved: str) -> bool:
+    """:func:`_agent_denied` for a caller already known to be an agent (worker threads)."""
+    from app.agent_boundary import agent_denied_path
+
+    try:
+        storage = os.path.realpath(_storage_dir())
+    except Exception:
+        storage = ""
+    try:
+        from app.settings_manager import get_root_storage_dir
+        root = os.path.realpath(get_root_storage_dir())
+    except Exception:
+        root = storage
+    if _under(resolved, os.path.join(storage, ".loomai")) or (
+            _under(resolved, os.path.join(root, ".loomai")) and not _under(resolved, storage)):
+        return True
+    return agent_denied_path(resolved, [storage, root])
+
+
+def _refuse_agent_local_io() -> None:
+    """With the credential boundary on, agents do not get the backend to touch local files.
+
+    The agent runs in the container with the shared workspace mounted: it
+    reads and writes there itself, with its own Unix permissions. Done by the
+    backend, the same file operation runs as ``fabric``, where every path,
+    link and race becomes a way past those permissions (WARP spec 05 A2.6).
+    For a VM, the ``upload-direct``, ``download-direct``, ``read-content``
+    and ``write-content`` routes carry the bytes in the request or response.
+    """
+    from app.agent_boundary import boundary_on
+    from app.request_actor import is_agent_request
+
+    if boundary_on() and is_agent_request():
+        raise HTTPException(status_code=403, detail=error_detail(
+            "AGENT_LOCAL_FILES",
+            "Agents read and write workspace files directly, not through the backend. For a VM, use "
+            "upload-direct, download-direct, read-content or write-content.",
+        ))
+
+
 def _safe_path(base: str, user_path: str, *, writable: bool = False) -> str:
     """Resolve *user_path* (absolute or relative to *base*) and confirm it lands
     inside an allowed root, rejecting traversals.
@@ -126,6 +192,13 @@ def _safe_path(base: str, user_path: str, *, writable: bool = False) -> str:
         raise HTTPException(status_code=400, detail=error_detail(
             "FILE_PATH_INVALID",
             "Access to the internal LoomAI settings directory is not allowed.",
+            path=user_path,
+        ))
+
+    if _agent_denied(resolved, storage, root, writable=writable):
+        raise HTTPException(status_code=403, detail=error_detail(
+            "FILE_PATH_FORBIDDEN",
+            "Agents cannot read or change credentials or files outside the workspace.",
             path=user_path,
         ))
 
@@ -249,6 +322,7 @@ def _get_sftp(slice_name: str, node_name: str):
 
 @router.get("/api/files")
 async def list_files(path: str = ""):
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path)
     if not os.path.isdir(target):
@@ -273,6 +347,7 @@ async def list_files(path: str = ""):
 
 @router.post("/api/files/upload")
 async def upload_files(path: str = "", files: List[UploadFile] = File(...)):
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path, writable=True)
     os.makedirs(target, exist_ok=True)
@@ -284,6 +359,9 @@ async def upload_files(path: str = "", files: List[UploadFile] = File(...)):
         # Prevent writing outside target
         if not resolved.startswith(os.path.realpath(target) + os.sep) and resolved != os.path.realpath(target):
             continue
+        if _agent_denied(resolved, writable=True):
+            raise HTTPException(status_code=403, detail=error_detail(
+                "FILE_PATH_FORBIDDEN", "Agents cannot write there.", path=f.filename))
         # Create intermediate directories for nested paths
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         content = await f.read()
@@ -299,6 +377,7 @@ class MkdirRequest(BaseModel):
 
 @router.post("/api/files/mkdir")
 async def create_folder(body: MkdirRequest, path: str = ""):
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path, writable=True)
     new_dir = os.path.join(target, body.name)
@@ -313,6 +392,7 @@ MAX_TEXT_SIZE = 5 * 1024 * 1024  # 5 MB
 @router.get("/api/files/content")
 async def read_file_content(path: str = ""):
     """Read text file content for in-browser editing."""
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path)
     if not os.path.isfile(target):
@@ -350,6 +430,7 @@ class FileContentBody(BaseModel):
 @router.put("/api/files/content")
 async def write_file_content(body: FileContentBody):
     """Write text file content from in-browser editor."""
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, body.path, writable=True)
     def _do():
@@ -368,6 +449,7 @@ async def write_file_content(body: FileContentBody):
 
 @router.get("/api/files/download")
 async def download_file(path: str = ""):
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path)
     if not os.path.isfile(target):
@@ -381,6 +463,7 @@ async def download_file(path: str = ""):
 
 @router.get("/api/files/download-folder")
 async def download_folder(path: str = ""):
+    _refuse_agent_local_io()
     base = _browse_dir()
     target = _safe_path(base, path)
     if not os.path.isdir(target):
@@ -389,14 +472,22 @@ async def download_folder(path: str = ""):
             f"Directory '{path}' not found in container storage.",
             path=path,
         ))
+    from app.request_actor import is_agent_request
+    agent = is_agent_request()
+
     def _do():
         buf = io.BytesIO()
         folder_name = os.path.basename(target) or "storage"
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for root, dirs, files in os.walk(target):
                 dirs[:] = [d for d in dirs if d not in (".provisions", ".boot-config", ".slice-keys", ".all_slices")]
+                if agent:
+                    dirs[:] = [d for d in dirs if d not in ("fabric_config", ".ssh", ".loomai")]
                 for fname in files:
                     full = os.path.join(root, fname)
+                    # zipfile follows a link to a file: judge where it lands
+                    if agent and _agent_denied_for(os.path.realpath(full)):
+                        continue
                     arcname = os.path.relpath(full, target)
                     zf.write(full, arcname)
         buf.seek(0)
@@ -411,6 +502,7 @@ async def download_folder(path: str = ""):
 
 @router.delete("/api/files")
 async def delete_file(path: str = ""):
+    _refuse_agent_local_io()
     base = _browse_dir()
     if not path or path.strip("/") == "":
         raise HTTPException(status_code=400, detail=error_detail(
@@ -468,6 +560,7 @@ class VmDownloadRequest(BaseModel):
 
 @router.post("/api/files/vm/{slice_name}/{node_name}/download")
 async def download_vm_file(slice_name: str, node_name: str, body: VmDownloadRequest):
+    _refuse_agent_local_io()
     slice_name = resolve_slice_name(slice_name)
     def _do():
         node_obj = _get_node(slice_name, node_name, allow_shared=True)
@@ -498,6 +591,7 @@ class VmUploadRequest(BaseModel):
 
 @router.post("/api/files/vm/{slice_name}/{node_name}/upload")
 async def upload_to_vm(slice_name: str, node_name: str, body: VmUploadRequest):
+    _refuse_agent_local_io()
     slice_name = resolve_slice_name(slice_name)
     def _do():
         base = _browse_dir()

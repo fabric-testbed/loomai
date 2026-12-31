@@ -276,3 +276,55 @@ Key architectural decisions for the fabric-webgui project.
 - (+) People get FABRIC's normal lease limits from the UI and their own terminal
 - (+) Agents stay capped by default, and the limit is visible and editable
 - (-) The marker is self-declared: an agent calling FABlib directly, or a tool that strips `LOOMAI_ACTOR`, is not capped. This is a guardrail, not a security boundary; real enforcement is FABRIC's project lease policy
+
+## ADR-018: Every Agent Tool Declares Its Effects
+
+**Status**: Accepted (first item of WARP phase 1)
+
+**Context**: Audit finding H2 is that most assistant tools run without asking. The list of tools that ask, `DESTRUCTIVE_TOOLS`, is a list of names, so a tool nobody added to it is ungated by default: `ssh_execute`, `write_vm_file`, `run_python_script` and `start_background_run` among them. The `loomai-harness` MCP server marked tools `destructive` by hand, and the marks had drifted: creating a draft was marked destructive and `submit_slice` relied on the lease cap alone. The WARP design (`fabric-testbed/secure-agents`) gates an action by what it does, not by its name, and that needs every tool to say what it does.
+
+**Decision**: `backend/app/policy/effects.yaml` holds one entry per tool for both surfaces, the chat assistant and the harness MCP server. An entry lists one or more of six effect classes: read (R), reversible write (W1), irreversible write (W2), spend (S), command (X) and send outside (E). A command says where it runs, an irreversible write names the arguments that identify the object, and a spend may name the arguments that set its size. `app/policy` loads and validates the file. A tool with no entry does not mount: it is removed from `TOOL_SCHEMAS` at import and `execute_tool` refuses it by name. If the file is missing or invalid, no tool is declared, so none mounts. The harness server is a separate stdlib-only process and cannot read the file, so its tools carry `effects=` at the definition, which is a required argument, and it asks the backend (`GET /api/policy/effects`) which tools are declared. It offers and runs a tool only if the backend declares it with the same effects; if the backend does not answer or the bundle did not load, it offers none. A test also fails if the definitions and the file differ. A chat tool whose declaration names an argument the tool does not accept does not mount either. The hash of the bundle is reported by `/api/health` as `policy_bundle.hash`.
+
+This change declares effects and decides nothing. No tool asks more or less than before in the chat assistant. The gate that reads the declarations, approval by button and receipts are the next three items.
+
+**Consequences**:
+- (+) A new tool cannot ship ungated by omission: without a declaration it is not offered to the model and cannot be called
+- (+) One reviewable file states what every tool can do; a change to it is a change to what an agent may do unasked and needs two human reviewers
+- (+) The harness marks now follow the declarations: a draft is no longer marked destructive, and spend, commands and outbound sends all are
+- (-) A broken bundle takes every assistant tool away until it is fixed. That is the intended failure, and `/api/health` reports it as degraded
+- (-) `destructiveHint` is set for spend, command and send-outside as well as irreversible writes, which is wider than the MCP meaning. A harness's own prompt is the only one on that path until LoomAI's gate covers it; the exact effect set is in `_meta.loomai.effects`
+
+## ADR-019: The Gate Decides From Declared Effects and the User's Level
+
+**Status**: Accepted (second item of WARP phase 1, first step: the decision is recorded, not enforced)
+
+**Context**: With effects declared (ADR-018), the next question is what to do with them. Today six tools ask, by name, and consent is read from the user's chat text. The WARP design has one gate that decides each call from its effect classes and the level the user chose: Guide me (L0), Ask me (L2, the default) or Handle it (L3). Its table says some classes are "covered by the plan", and the Experiment Plan does not exist until phase 2.
+
+**Decision**: `backend/app/policy/levels.yaml` holds the class by level table as part of the policy bundle, so it is covered by the bundle hash and loads or fails with it. `app/policy/gate.py` has one function, `decide(tool, surface)`, which returns auto, ask or deny with the rule that decided. A call with several effects takes the strictest answer. The mode is the setting `ai.assistant.mode`; a value that is not a mode is treated as Guide me. Until plans exist, reversible draft edits (W1) run unasked from L1 up, spend (S) asks on every call, and every command (X) asks. L3 needs a project envelope that does not exist yet, so the table has no L3 row and a user who picks Handle it gets L2. The level a call is decided at is the lowest of the mode's level and the ceilings in the same file: an environment ceiling (hub L2, local L3) and a model ceiling (a compact-tier model is capped at L1). A model that is not known gets the lowest model ceiling. A chat turn binds its level once, when it knows its model, and every call in the turn is decided at that level; binding again can lower it and never raise it. An undeclared tool, a bundle that did not load and an error inside the decision are all a deny.
+
+This step records and enforces nothing. `execute_tool` writes the decision to the tool span (`loomai.gate.decision`, `loomai.gate.rule`, `loomai.effects`, `loomai.level`, `loomai.policy_bundle`) and runs the tool as before. `/api/health` reports `policy_bundle.gate_enforcing: false`. Enforcement arrives with the approval buttons, because an "ask" with no button to answer it would only be a refusal.
+
+**Consequences**:
+- (+) The decisions can be read from traces for real use before anything is blocked, which shows how often Ask me would ask
+- (+) The table is data under the same two-reviewer rule as `effects.yaml`, and a row can only say auto or ask, so no edit to it can add a silent refusal or remove the built-in denies
+- (-) A recorded "ask" is not an approval that was requested. Anyone reading the traces has to check `gate_enforcing` first
+- (-) The L1 and L2 rows are the same until plans exist, so the model ceiling changes the recorded level and not yet any decision
+- (-) The mode setting exists with no user interface and no effect on behaviour until the next step
+- (-) Only the chat dispatcher records. The harness MCP server and the REST routes do not call the gate yet
+
+## ADR-020: An Approval Is a Backend Object Bound to One Call
+
+**Status**: Accepted (third item of WARP phase 1, first step: the store and its API; nothing asks for an approval yet)
+
+**Context**: Consent today is read from the user's chat text (`app/assistant_consent.py`). The 2026-11-10 failure case is a submit that ran after the user wrote "don't submit it": the check matched the word and ignored the negation. The WARP design replaces this with an approval the user gives by button, bound to the exact action.
+
+**Decision**: `backend/app/approvals.py` holds approval objects. One covers one call: it records a hash of the surface, the tool and the arguments in canonical JSON, the object an irreversible write names, the effects, the level, the rule that asked, and the hash of the policy bundle. It lasts 10 minutes, is void once the bundle in force changes, and is used once. Only a pending approval can be approved or denied. `GET /api/approvals`, `GET /api/approvals/{id}` and `POST /api/approvals/{id}/approve|deny` expose it; approve and deny refuse a request marked `X-LoomAI-Actor: agent`. The store is in memory.
+
+Nothing creates or consumes approvals yet. The chat dispatcher and the harness round-trip start using them when the gate enforces, with the buttons.
+
+**Consequences**:
+- (+) "Yes" can only mean the call that was shown: a changed argument, a rulebook change, a second use or ten minutes each need a new approval
+- (-) The agent marker is self-declared. A harness agent that forges a request without the header can approve its own call until the credential boundary exists (WARP phase 3); the installation is advisory for those agents until then
+- (-) A backend restart forgets pending approvals, and there is no durable record of decided ones until the audit log (the fourth item)
+- (-) The approver is not recorded: a LoomAI backend serves one user, and the audit log will carry the identity
+

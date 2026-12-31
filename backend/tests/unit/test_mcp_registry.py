@@ -244,8 +244,9 @@ class TestHarnessWiring:
         assert script.exists()
         assert script.stat().st_mode & 0o111
         body = script.read_text()
-        assert FABRIC_METRICS.url in body
-        assert "Authorization: Bearer" in body
+        # Through the backend's relay, which adds the token: never the token on the command line
+        assert "/api/mcp-relay/fabric-metrics" in body and "--allow-http" in body
+        assert "Authorization" not in body and "id_token" not in body
 
     def test_claude_mcp_servers_cover_every_registered_server(self, tmp_path):
         from app.harness_config import claude_mcp_servers
@@ -276,10 +277,13 @@ class TestHarnessWiring:
         assert "https://open.test/mcp" in script
 
     def test_wrapper_follows_the_canonical_token_resolution_order(self):
-        """Must match settings_manager.get_token_path(), not a shortcut."""
+        """An operator's own token server reads the token itself, as settings_manager.get_token_path() does."""
         from app.harness_config import _mcp_remote_script
 
-        script = _mcp_remote_script(FABRIC_METRICS)
+        srv = MCPServer(name="mine", label="Mine", description="", url="https://mine.test/mcp",
+                        auth="fabric_token", builtin=False)
+        script = _mcp_remote_script(srv)
+        assert "https://mine.test/mcp" in script and "mcp-relay" not in script
         # Exact path first (honours the settings paths.token_file override)...
         assert "get_token_path" in script
         # ...then the documented fallback chain.

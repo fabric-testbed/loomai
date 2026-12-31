@@ -32,7 +32,7 @@ from kubernetes_asyncio.client import (
     V1PersistentVolumeClaimVolumeSource,
 )
 
-from app.auth.pod_token import create_pod_activity_token
+from app.auth.pod_token import create_pod_activity_token, create_pod_record_token
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -65,6 +65,15 @@ def sanitize_username(username: str) -> str:
     safe = re.sub(r"[^a-z0-9\-]", "-", username.lower())
     safe = re.sub(r"-+", "-", safe).strip("-")
     return safe[:63]
+
+
+def bare_host(value: str) -> str:
+    """``https://cm.example/`` -> ``cm.example``: the form fabric_rc and FABlib use."""
+    value = (value or "").strip()
+    for scheme in ("https://", "http://"):
+        if value.lower().startswith(scheme):
+            value = value[len(scheme):]
+    return value.rstrip("/")
 
 
 def build_pod_manifest(
@@ -102,10 +111,11 @@ def build_pod_manifest(
 
     # Environment variables
     env_vars = [
-        V1EnvVar(name="FABRIC_CREDMGR_HOST", value=f"https://{settings.FABRIC_CM_HOST}"),
-        V1EnvVar(name="FABRIC_ORCHESTRATOR_HOST", value=f"https://{settings.FABRIC_ORCHESTRATOR_HOST}"),
-        V1EnvVar(name="FABRIC_CORE_API_HOST", value=settings.FABRIC_CORE_API_HOST),
-        V1EnvVar(name="FABRIC_BASTION_HOST", value=settings.FABRIC_BASTION_HOST),
+        # Bare host names, as in fabric_rc: FABlib adds the scheme itself
+        V1EnvVar(name="FABRIC_CREDMGR_HOST", value=bare_host(settings.FABRIC_CM_HOST)),
+        V1EnvVar(name="FABRIC_ORCHESTRATOR_HOST", value=bare_host(settings.FABRIC_ORCHESTRATOR_HOST)),
+        V1EnvVar(name="FABRIC_CORE_API_HOST", value=bare_host(settings.FABRIC_CORE_API_HOST)),
+        V1EnvVar(name="FABRIC_BASTION_HOST", value=bare_host(settings.FABRIC_BASTION_HOST)),
         V1EnvVar(name="FABRIC_CONFIG_DIR", value="/home/fabric/work/fabric_config"),
         V1EnvVar(name="FABRIC_TOKEN_LOCATION", value="/home/fabric/work/fabric_config/id_token.json"),
         V1EnvVar(name="LOOMAI_BASE_PATH", value=base_path),
@@ -113,6 +123,9 @@ def build_pod_manifest(
         # Lets the backend tell the hub it is running a job, so the idle
         # culler does not stop the pod mid-run (app/routes/activity.py).
         V1EnvVar(name="LOOMAI_HUB_ACTIVITY_TOKEN", value=create_pod_activity_token(username)),
+        # Lets the backend append its audit-record hashes to the hub, and
+        # nothing else (app/routes/record_anchors.py).
+        V1EnvVar(name="LOOMAI_HUB_RECORD_TOKEN", value=create_pod_record_token(username)),
         # CILogon tokens injected from K8s Secret
         V1EnvVar(
             name="CILOGON_ID_TOKEN",

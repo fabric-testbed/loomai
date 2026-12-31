@@ -8,10 +8,12 @@ from sqlalchemy import (
     Boolean,
     Column,
     DateTime,
+    Float,
     ForeignKey,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship
@@ -73,3 +75,22 @@ class TokenStore(Base):
     updated_at = Column(DateTime, onupdate=func.now(), server_default=func.now())
 
     user = relationship("User", back_populates="token_stores")
+
+
+class RecordAnchor(Base):
+    """One audit-row hash a user's pod sent (WARP receipts; app/routes/record_anchors.py).
+
+    Append-only: rows are inserted and never updated or deleted by the hub.
+    """
+
+    __tablename__ = "record_anchors"
+    __table_args__ = (UniqueConstraint("username", "session", "seq", name="uq_record_anchor_row"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    username = Column(String(255), nullable=False, index=True)
+    session = Column(String(128), nullable=False)
+    seq = Column(Integer, nullable=False)
+    prev = Column(String(80), nullable=False)
+    row_hash = Column(String(80), nullable=False)
+    row_ts = Column(Float, nullable=True)       # the pod's clock; received_at is the hub's
+    received_at = Column(DateTime, server_default=func.now(), nullable=False)

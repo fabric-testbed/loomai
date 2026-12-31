@@ -78,6 +78,22 @@ class CacheEntry:
         )
 
 
+def _scoped(key: str) -> str:
+    """The cache key for the caller: agents with agent tokens get their own entries."""
+    try:
+        from app.agent_tokens import cache_key
+        return cache_key(key)
+    except Exception:
+        return key
+
+
+def _both(key: str) -> tuple[str, str]:
+    """A key and its agent-token twin, so a mutation invalidates both views."""
+    from app.agent_tokens import AGENT_CACHE_PREFIX
+    base = key[len(AGENT_CACHE_PREFIX):] if key.startswith(AGENT_CACHE_PREFIX) else key
+    return base, AGENT_CACHE_PREFIX + base
+
+
 class FabricCallManager:
     """Centralized manager for all FABlib read calls.
 
@@ -128,6 +144,7 @@ class FabricCallManager:
         Exception
             If the fetcher fails and no stale data is available.
         """
+        key = _scoped(key)
         # Fast path (no lock): check for fresh cache hit
         entry = self._cache.get(key)
         if entry is not None and entry.is_fresh(max_age):
@@ -187,7 +204,7 @@ class FabricCallManager:
         Safe from sync code and pool threads. Invalidated data is never
         returned; pass *max_age* to also require freshness by age.
         """
-        entry = self._cache.get(key)
+        entry = self._cache.get(_scoped(key))
         if entry is None or entry.data is None or entry.invalidated:
             return None
         if max_age is not None and (time.time() - entry.timestamp) >= max_age:
@@ -200,6 +217,7 @@ class FabricCallManager:
         For callers that fetched outside :meth:`get` (sync paths that cannot
         await). Safe from sync code and pool threads.
         """
+        key = _scoped(key)
         entry = self._cache.get(key)
         if entry is None:
             entry = CacheEntry()
@@ -216,20 +234,25 @@ class FabricCallManager:
         flight will not stamp its (pre-mutation) result as fresh.
 
         Safe to call from sync or async context (does not acquire the async lock).
+        Invalidates the user's and the agents' entry alike: a mutation by
+        either makes both views stale.
         """
-        entry = self._cache.get(key)
-        if entry is not None:
-            self._invalidate_entry(entry)
+        for k in _both(key):
+            entry = self._cache.get(k)
+            if entry is not None:
+                self._invalidate_entry(entry)
 
     def invalidate_prefix(self, prefix: str) -> None:
-        """Invalidate all entries whose key starts with *prefix*."""
+        """Invalidate all entries whose key starts with *prefix* (user's and agents')."""
+        prefixes = _both(prefix)
         for k, entry in list(self._cache.items()):
-            if k.startswith(prefix):
+            if k.startswith(prefixes):
                 self._invalidate_entry(entry)
 
     def clear(self, key: str) -> None:
-        """Drop an entry entirely (no stale fallback remains)."""
-        self._cache.pop(key, None)
+        """Drop an entry entirely (no stale fallback remains), user's and agents'."""
+        for k in _both(key):
+            self._cache.pop(k, None)
 
     def clear_all(self) -> None:
         """Drop every entry. Use when the user/token/project changes: nothing

@@ -431,12 +431,17 @@ def _serialize_network_from_topology(
         if iface_name in context.interface_cache
     ]
 
+    bandwidth = _network_bandwidth(fallback_net if fallback_net is not None else net)
+    route_hops = _network_route_hops(net, fallback_net=fallback_net)
+
     return {
         "name": net_name,
         "type": net_type,
         "layer": layer,
         "subnet": str(subnet) if subnet else "",
         "gateway": str(gateway) if gateway else "",
+        "bandwidth": bandwidth,
+        "route_hops": route_hops,
         "public_ips": _label_public_ips(net_type, _value(net, "labels", None)),
         "interfaces": interfaces,
     }
@@ -452,15 +457,98 @@ def serialize_network(net, *, context: _SerializationContext | None = None) -> d
         serialize_interface(i, network_name=net_name, context=context)
         for i in (_safe(net.get_interfaces, []) or [])
     ]
+    bandwidth = _network_bandwidth(net)
+    route_hops = _network_route_hops(net)
     return {
         "name": net_name,
         "type": net_type,
         "layer": layer,
         "subnet": _safe(lambda: str(net.get_subnet()) if net.get_subnet() else ""),
         "gateway": _safe(lambda: str(net.get_gateway()) if net.get_gateway() else ""),
+        "bandwidth": bandwidth,
+        "route_hops": route_hops,
         "public_ips": _fablib_public_ips(net, net_type),
         "interfaces": interfaces,
     }
+
+
+def _coerce_int_or_none(value: Any) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        number = float(value)
+    except Exception:
+        return None
+    if not number.is_integer():
+        return None
+    return int(number)
+
+
+def _fim_network(net: Any) -> Any:
+    """The FIM network service behind *net*: a FABlib network's, or *net* itself."""
+    fim = _safe_method(net, "get_fim", None)
+    return fim if fim is not None else net
+
+
+def _network_bandwidth(net: Any) -> int | None:
+    """Requested bandwidth in Gbps, or None when none was set.
+
+    Read from the FIM capacities: FABlib's ``get_bandwidth`` answers 1 for a
+    network with no bandwidth, which would show a value nobody asked for.
+    """
+    capacities = _value(_fim_network(net), "capacities", None)
+    if capacities is None:
+        return None
+    return _coerce_int_or_none(_value(capacities, "bw", None))
+
+
+def _route_hops_from_ero(ero: Any) -> list[str] | None:
+    if ero is None:
+        return None
+
+    candidates: list[Any] = []
+    # FIM's ERO carries a Path whose a2z list holds the hops in order.
+    a2z = _value(_value(ero, "payload", None), "a2z", None)
+    if isinstance(a2z, (list, tuple)) and len(a2z) > 0:
+        candidates = list(a2z)
+    for attr in () if candidates else ("hops", "hop_list", "path", "nodes"):
+        value = _value(ero, attr, None)
+        if isinstance(value, (list, tuple)) and len(value) > 0:
+            candidates = list(value)
+            break
+
+    if not candidates and isinstance(ero, (list, tuple)):
+        candidates = list(ero)
+
+    hops: list[str] = []
+    for item in candidates:
+        hop = ""
+        if isinstance(item, str):
+            hop = item
+        elif isinstance(item, dict):
+            hop = str(item.get("site") or item.get("name") or item.get("hop") or "")
+        else:
+            hop = str(
+                _value(item, "site", "")
+                or _value(item, "name", "")
+                or _value(item, "hop", "")
+                or ""
+            )
+        hop = hop.strip().upper()
+        if hop:
+            hops.append(hop)
+
+    return hops or None
+
+
+def _network_route_hops(net: Any, *, fallback_net: Any | None = None) -> list[str] | None:
+    parsed = _route_hops_from_ero(_value(_fim_network(net), "ero", None))
+    if parsed is not None:
+        return parsed
+
+    if fallback_net is not None and fallback_net is not net:
+        return _network_route_hops(fallback_net)
+    return None
 
 
 def serialize_facility_port(fp, *, context: _SerializationContext | None = None) -> dict[str, Any]:

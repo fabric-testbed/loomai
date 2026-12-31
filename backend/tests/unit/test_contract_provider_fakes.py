@@ -95,3 +95,17 @@ def test_contract_chameleon_session_tracks_mutating_fake_resources(monkeypatch):
     session.api_delete("network", f"/v2.0/floatingips/{floating_ip['id']}")
     assert session.api_get("network", "/v2.0/floatingips")["floatingips"] == []
     chameleon_manager.reset_sessions()
+
+
+def test_contract_fabric_serves_the_site_fetcher():
+    """The site routes ask FABlib to update; the fake must take the same call."""
+    from unittest.mock import patch
+
+    from app.routes import resources as res
+
+    manager = FakeFablibManager()
+    with patch("app.routes.resources.get_fablib", return_value=manager):
+        sites = res._fetch_sites_locked()
+        fresh = res._fetch_sites_locked(force=True)
+
+    assert sites and sites == fresh

@@ -126,6 +126,27 @@ class LoadTemplateRequest(BaseModel):
 _WEAVE_CONFIG_DEFAULTS = {"run_script": "weave.sh", "log_file": "weave.log"}
 
 
+def _contain_weave_files(tmpl_dir: str, config: dict) -> dict:
+    """Keep the files weave.json names (``run_script``, ``log_file``) inside the weave.
+
+    weave.json is written by whoever can write the workspace, a coding agent
+    included, and the backend opens and runs these names as its own user: an
+    absolute path or ``..`` would point it at the token or a key (WARP spec 05
+    A2.6). A name that leaves the weave falls back to the default.
+    """
+    base = os.path.realpath(tmpl_dir)
+    for key, default in _WEAVE_CONFIG_DEFAULTS.items():
+        name = config.get(key)
+        if not isinstance(name, str) or not name:
+            config[key] = default
+            continue
+        full = os.path.realpath(os.path.join(base, name))
+        if os.path.isabs(name) or not full.startswith(base + os.sep):
+            logger.warning("weave.json %s %r leaves %s; using %s", key, name, tmpl_dir, default)
+            config[key] = default
+    return config
+
+
 def _read_weave_config(tmpl_dir: str) -> dict[str, str] | None:
     """Read weave.json from a template directory.
 
@@ -139,7 +160,7 @@ def _read_weave_config(tmpl_dir: str) -> dict[str, str] | None:
             with open(weave_json_path) as f:
                 config = json.load(f)
             # Merge with defaults
-            return {**_WEAVE_CONFIG_DEFAULTS, **config}
+            return _contain_weave_files(tmpl_dir, {**_WEAVE_CONFIG_DEFAULTS, **config})
         except Exception:
             return dict(_WEAVE_CONFIG_DEFAULTS)
 

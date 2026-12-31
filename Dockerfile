@@ -19,7 +19,7 @@ WORKDIR /app
 COPY backend/requirements.txt .
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc python3-dev libffi-dev libssl-dev \
-    openssh-client git nginx supervisor tmux sudo curl bubblewrap \
+    openssh-client git nginx supervisor tmux sudo curl bubblewrap acl \
     vim nano less htop strace tree jq wget rsync zip unzip bzip2 \
     iputils-ping dnsutils net-tools traceroute ripgrep \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
@@ -44,13 +44,21 @@ RUN apt-get update && apt-get purge -y gcc python3-dev libffi-dev \
 RUN useradd -m -s /bin/bash -d /home/fabric fabric && \
     echo "fabric ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/fabric && \
     chmod 0440 /etc/sudoers.d/fabric
+# Credential boundary (WARP spec 05 A2.6): coding agents can run as `agent`, no
+# sudo, sharing the workspace with fabric through the `loomai` group. Off
+# unless LOOMAI_AGENT_BOUNDARY=1; scripts/agent_boundary.sh sets the modes.
+RUN groupadd loomai && useradd -m -s /bin/bash -d /home/agent -G loomai agent \
+    && usermod -aG loomai fabric
 
 # Nginx + supervisor config (changes rarely — good cache layer)
 RUN rm -f /etc/nginx/sites-enabled/default \
     && (sed -i 's|pid /run/nginx.pid;|pid /tmp/nginx.pid;|' /etc/nginx/nginx.conf || \
         sed -i '1i pid /tmp/nginx.pid;' /etc/nginx/nginx.conf) \
     && mkdir -p /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /var/lib/nginx \
-    && chown -R fabric:fabric /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /var/lib/nginx
+    && chown -R fabric:fabric /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /var/lib/nginx \
+    && : > /etc/nginx/loomai-jupyter-auth.conf \
+    && chown fabric:fabric /etc/nginx/loomai-jupyter-auth.conf \
+    && chmod 600 /etc/nginx/loomai-jupyter-auth.conf
 
 RUN cat > /etc/nginx/conf.d/default.conf <<'NGINX'
 map $http_upgrade $connection_upgrade {
@@ -83,6 +91,7 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1800s;
@@ -100,6 +109,7 @@ server {
         proxy_set_header Connection '';
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 1800s;
@@ -112,6 +122,7 @@ server {
         proxy_pass http://127.0.0.1:8000;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 300s;
@@ -130,6 +141,7 @@ server {
         proxy_set_header Content-Length "";
         proxy_set_header Host $host;
         proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_connect_timeout 5s;
         proxy_read_timeout 5s;
     }
@@ -137,11 +149,14 @@ server {
     location ^~ /jupyter/ {
         auth_request /_auth_check;
         proxy_pass http://127.0.0.1:8889;
+        # Authorization: token ... for JupyterLab, written by entrypoint.sh
+        include /etc/nginx/loomai-jupyter-auth.conf;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 604800s;
@@ -157,6 +172,7 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 604800s;
@@ -172,6 +188,7 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 604800s;
@@ -187,6 +204,7 @@ server {
         proxy_set_header Connection $connection_upgrade;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 604800s;
@@ -201,6 +219,7 @@ server {
         proxy_set_header Connection "upgrade";
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-LoomAI-Peer $remote_addr:$remote_port;
         proxy_read_timeout 604800s;
         proxy_send_timeout 604800s;
         proxy_buffering off;
@@ -260,7 +279,9 @@ ENV FABRIC_CONFIG_DIR=/home/fabric/work/fabric_config
 ENV FABRIC_STORAGE_DIR=/home/fabric/work
 ENV HOME=/home/fabric
 RUN python3 -m app.harness_config --workspace /home/fabric/work --home /home/fabric --quiet \
-    && chown -R fabric:fabric /home/fabric
+    && python3 -m app.harness_config --workspace /home/fabric/work --home /home/agent --quiet \
+    && chown -R fabric:fabric /home/fabric \
+    && chown -R agent:agent /home/agent
 # Keep the matplotlib cache on the storage mount: always writable (the
 # entrypoint chowns /home/fabric/work on every start) and persistent across
 # pod restarts, unlike the default ~/.cache which can end up root-owned.

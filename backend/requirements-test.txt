@@ -11,7 +11,7 @@
 # Runtime/container deps belong in requirements.txt, not this file.
 fastapi==0.141.1
 uvicorn[standard]==0.35.0
-fabrictestbed-extensions @ git+https://github.com/fabric-testbed/fabrictestbed-extensions.git@main
+fabrictestbed-extensions @ git+https://github.com/fabric-testbed/fabrictestbed-extensions.git@c6deb5622c7e5252fc7e563fae8340c3a8064a90
 pydantic>=2.0
 python-multipart>=0.0.9
 websockets>=12.0
@@ -36,3 +36,4 @@ opentelemetry-instrumentation-httpx>=0.48b0
 pytest
 pytest-cov
 pytest-asyncio
+pytest-timeout

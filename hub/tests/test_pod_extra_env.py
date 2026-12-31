@@ -44,7 +44,7 @@ def test_hub_managed_and_per_spawn_values_win(monkeypatch):
     pod = _build(extra_env={"FABRIC_PROJECT_ID": "from-spawn"})
     env = _env(pod)
     names = [e.name for e in pod.spec.containers[0].env]
-    assert env["FABRIC_CREDMGR_HOST"] == f"https://{settings.FABRIC_CM_HOST}"
+    assert env["FABRIC_CREDMGR_HOST"] == T.bare_host(settings.FABRIC_CM_HOST)
     assert env["FABRIC_PROJECT_ID"] == "from-spawn"
     assert env["OTEL_SERVICE_NAME"] == "loomai-backend"
     assert len(names) == len(set(names)), "no duplicate env names"
@@ -55,7 +55,7 @@ def test_bad_or_empty_value_is_ignored(monkeypatch, raw):
     monkeypatch.setattr(settings, "SINGLEUSER_EXTRA_ENV", raw)
     env = _env(_build())
     assert "OTEL_SERVICE_NAME" not in env
-    assert env["FABRIC_CREDMGR_HOST"].startswith("https://")
+    assert env["FABRIC_CREDMGR_HOST"] == T.bare_host(settings.FABRIC_CM_HOST)
 
 
 def test_non_string_values_are_stringified(monkeypatch):

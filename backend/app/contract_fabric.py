@@ -847,7 +847,8 @@ class FakeFablibManager:
     def get_slices(self) -> list[FakeSlice]:
         return list(self._slices_by_name.values())
 
-    def get_resources(self) -> FakeResources:
+    def get_resources(self, update: bool = False, force_refresh: bool = False, **_kwargs: Any) -> FakeResources:
+        # Same arguments as FABlib's get_resources; the fake's data never goes stale.
         return self._resources
 
     def show_config(self) -> dict[str, str]:

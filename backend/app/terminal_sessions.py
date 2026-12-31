@@ -132,14 +132,21 @@ async def _run_reader(session: TerminalSession) -> None:
             q.put_nowait(None)         # signal end-of-stream to attached clients
 
 
+def agent_command(command: list[str], env: dict) -> tuple[list[str], dict]:
+    """Wrap *command* to run as the agent user (:func:`app.agent_boundary.agent_command`)."""
+    from app.agent_boundary import agent_command as _wrap
+    return _wrap(command, env)
+
+
 def create(*, type: str, command: list[str], label: str = "",
-           cwd: str | None = None, env: dict | None = None) -> TerminalSession:
+           cwd: str | None = None, env: dict | None = None, as_agent: bool = False) -> TerminalSession:
     """Spawn a PTY-backed session and start its reader. Must be called with a
     running event loop (i.e. from an async route/test).
 
     *command* is the argv (e.g. ``["/bin/bash", "-l"]`` or an AI tool). *env* is
     a tool-specific overlay merged onto the process environment — secrets go
-    here, never onto the argv.
+    here, never onto the argv. With *as_agent* the process runs as the agent
+    user with only *env* and :data:`AGENT_BASE_ENV` (:func:`agent_command`).
     """
     session_id = uuid.uuid4().hex[:12]
     master_fd, slave_fd = pty.openpty()
@@ -151,9 +158,12 @@ def create(*, type: str, command: list[str], label: str = "",
     except OSError:
         pass
 
-    full_env = {**os.environ, "TERM": "xterm-256color"}
-    if env:
-        full_env.update(env)
+    if as_agent:
+        command, full_env = agent_command(command, {"TERM": "xterm-256color", **(env or {})})
+    else:
+        full_env = {**os.environ, "TERM": "xterm-256color"}
+        if env:
+            full_env.update(env)
     run_cwd = cwd if (cwd and os.path.isdir(cwd)) else None
 
     proc = subprocess.Popen(

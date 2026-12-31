@@ -4,6 +4,7 @@ import TitleBar from '../components/TitleBar';
 
 vi.mock('../api/client', () => ({
   checkForUpdate: vi.fn().mockResolvedValue({ update_available: false }),
+  listApprovals: vi.fn().mockResolvedValue({ approvals: [] }),
 }));
 
 const AI_TOOLS = [
@@ -38,6 +39,7 @@ function openAccountMenu() {
 
 afterEach(() => {
   delete (window as any).__LOOMAI_BASE_PATH;
+  delete (window as any).__LOOMAI_AGENT_BOUNDARY;
 });
 
 describe('TitleBar account menu', () => {
@@ -194,6 +196,36 @@ describe('TitleBar AI tools menu', () => {
     const note = screen.getByTestId('titlebar-local-tools-note');
     expect(note).toHaveTextContent('2 coding agents');
     expect(note).toHaveAttribute('title', expect.stringContaining('OpenCode, Claude Code'));
+  });
+
+  it('on a hub pod behind the credential boundary offers the coding agents', () => {
+    (window as any).__LOOMAI_BASE_PATH = '/user/test';
+    (window as any).__LOOMAI_AGENT_BOUNDARY = true;
+    const onLaunchAiTool = vi.fn();
+    renderBar({ onLaunchAiTool });
+    openAiMenu();
+    expect(screen.getByText('OpenCode')).toBeInTheDocument();
+    expect(screen.queryByTestId('titlebar-local-tools-note')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('OpenCode'));
+    expect(onLaunchAiTool).toHaveBeenCalledWith('opencode');
+  });
+
+  it('opens a coding agent beside the slice views', () => {
+    const onLaunchAiTool = vi.fn();
+    const onOpenAiToolBeside = vi.fn();
+    renderBar({ onLaunchAiTool, onOpenAiToolBeside });
+    openAiMenu();
+    expect(screen.queryByTestId('titlebar-ai-beside-loomai')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('titlebar-ai-beside-opencode'));
+    expect(onOpenAiToolBeside).toHaveBeenCalledWith('opencode', 'OpenCode');
+    expect(onLaunchAiTool).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('titlebar-ai-beside-opencode')).not.toBeInTheDocument(); // menu closed
+  });
+
+  it('shows no beside button without a handler', () => {
+    renderBar();
+    openAiMenu();
+    expect(screen.queryByTestId('titlebar-ai-beside-opencode')).not.toBeInTheDocument();
   });
 });
 

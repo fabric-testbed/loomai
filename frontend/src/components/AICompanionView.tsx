@@ -15,6 +15,7 @@ import LoomAIChatView from './LoomAIChatView';
 import SparklesIcon from './SparklesIcon';
 import '../styles/ai-companion.css';
 import { Modal } from './Modal';
+import { codingAgentsLocalOnly, opencodeWebAvailable } from '../utils/codingAgents';
 
 const TERM_THEME = {
   background: '#1a1a2e',
@@ -175,8 +176,6 @@ export default function AICompanionView({ selectedTool, onToolChange, visible = 
     }
   }, [visible]);
 
-  const isHubMode = typeof window !== 'undefined' && !!(window as any).__LOOMAI_BASE_PATH;
-
   const visibleTools = TOOLS.filter((t) => {
     if (enabledTools[t.id] === false) return false;
     // Hide tools that are known to be not-installed
@@ -239,7 +238,7 @@ export default function AICompanionView({ selectedTool, onToolChange, visible = 
   const renderDirectTool = () => {
     if (!selectedTool) return null;
     if (selectedTool === 'loomai') return <LoomAIChatView visible={visible} />;
-    if (selectedTool === 'opencode') return <OpenCodeWebView visible={visible} />;
+    if (selectedTool === 'opencode' && opencodeWebAvailable()) return <OpenCodeWebView visible={visible} />;
     if (selectedTool === 'aider') return <AiderWebView visible={visible} />;
     return <TerminalCompanionView toolId={selectedTool} visible={visible} />;
   };
@@ -264,7 +263,7 @@ export default function AICompanionView({ selectedTool, onToolChange, visible = 
       ) : showCards ? (
         <div className="ai-cards" data-help-id="ai-companion.launcher">
           {visibleTools.map((tool) => {
-            const hubDisabled = isHubMode && tool.id !== 'loomai';
+            const hubDisabled = codingAgentsLocalOnly() && tool.id !== 'loomai';
             const ready = tool.needsKey ? hasKey : true;
             const toolStatus = installStatus[tool.id];
             const isInstalled = !toolStatus || toolStatus.installed;

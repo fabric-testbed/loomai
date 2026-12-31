@@ -8,6 +8,7 @@ import { pickRootError } from '../utils/assistantHandoff';
 
 const LogView = React.lazy(() => import('./LogView'));
 const TerminalHost = React.lazy(() => import('./TerminalHost'));
+const TerminalCompanionView = React.lazy(() => import('./TerminalCompanionView'));
 import { destroyTerminalSession, requestTerminalFocus } from '../utils/terminalStore';
 import {
   type SplitDirection, type SplitNode, type LeafNode, type LayoutNode,
@@ -32,6 +33,8 @@ export interface TerminalTab {
   sphereNode?: string;
   sphereXdc?: string;
   sphereProject?: string;
+  /** A coding agent's terminal (OpenCode, Goose, ...) opened beside the other views */
+  aiToolId?: string;
 }
 
 export interface BootConfigError {
@@ -340,11 +343,14 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
   useEffect(() => {
     if (terminals.length > prevTermCount.current) {
       const newest = terminals[terminals.length - 1];
-      activateTab(newest.id);
-      setExpanded(true);
+      // A terminal opened straight into the side panel is not this panel's to show
+      if (!excludeTabIds.includes(newest.id)) {
+        activateTab(newest.id);
+        setExpanded(true);
+      }
     }
     prevTermCount.current = terminals.length;
-  }, [terminals.length, setExpanded, activateTab, terminals]);
+  }, [terminals.length, setExpanded, activateTab, terminals, excludeTabIds]);
 
   const prevErrorCount = useRef(errors.length);
   useEffect(() => {
@@ -711,6 +717,7 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
         if (tabId.startsWith('boot:')) return `Boot config output for ${tabId.slice(5)}`;
         if (tabId.startsWith('local-term-')) return 'Shell terminal on the backend container';
         const term = terminals.find(t => t.id === tabId);
+        if (term?.aiToolId) return `${term.label} — coding agent terminal`;
         if (term) {
           // SPHERE node terminal (SSH through an XDC jump chain).
           if (term.sphereNode) {
@@ -825,6 +832,13 @@ export default React.memo(function BottomPanel({ terminals, onCloseTerminal, val
           );
         }
         const term = terminals.find(t => t.id === tabId);
+        if (term?.aiToolId) {
+          return (
+            <div style={{ display: isActive ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>
+              <React.Suspense fallback={null}><TerminalCompanionView toolId={term.aiToolId} visible={isActive} compact /></React.Suspense>
+            </div>
+          );
+        }
         if (term) {
           return (
             <div style={{ display: isActive ? 'flex' : 'none', flex: 1, overflow: 'hidden' }}>

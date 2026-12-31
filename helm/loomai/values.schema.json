@@ -155,6 +155,22 @@
             }
           }
         },
+        "fabricOrchestrator": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            }
+          }
+        },
+        "fabricBastion": {
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            }
+          }
+        },
         "fabricCoreAPI": {
           "type": "object",
           "required": [

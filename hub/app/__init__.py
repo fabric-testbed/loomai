@@ -5,4 +5,4 @@ and the outgoing X-LoomAI-Version tracking header read from here — they were
 previously separate literals and had drifted to 0.7.13 and 0.2.0.
 """
 
-__version__ = "0.7.21"
+__version__ = "0.7.22"

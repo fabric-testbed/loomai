@@ -1,6 +1,6 @@
 fastapi==0.141.1
 uvicorn[standard]==0.35.0
-fabrictestbed-extensions @ git+https://github.com/fabric-testbed/fabrictestbed-extensions.git@main
+fabrictestbed-extensions @ git+https://github.com/fabric-testbed/fabrictestbed-extensions.git@c6deb5622c7e5252fc7e563fae8340c3a8064a90
 pydantic>=2.0
 python-multipart>=0.0.9
 websockets>=12.0
@@ -8,6 +8,9 @@ paramiko>=3.4
 # At-rest encryption of settings.json secrets (app/secretbox.py). Already
 # installed transitively via paramiko; listed because we import it directly.
 cryptography>=42
+# The policy bundle (app/policy/effects.yaml). Already installed transitively
+# via fabric_fim; listed because we import it directly.
+PyYAML>=6.0
 requests>=2.31
 httpx>=0.27
 openai>=1.0

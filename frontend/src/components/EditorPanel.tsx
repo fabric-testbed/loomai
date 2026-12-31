@@ -9,6 +9,10 @@ import ImageComboBox from './editor/ImageComboBox';
 import AddSliverMenu, { type AddSliverType } from './editor/AddSliverMenu';
 import { alertDialog, confirmDialog } from './AppDialogProvider';
 import { getFacilityPortSlivers, type FabricFacilityPortSliver } from '../utils/fabricSlivers';
+import { isExtNetworkType } from '../utils/extNetwork';
+import PublicIpModal from './PublicIpModal';
+import SshKeyModal from './SshKeyModal';
+import BackbonePaths from './editor/BackbonePaths';
 import '../styles/editor.css';
 
 /** Return the first available name like "prefix1", "prefix2", etc. */
@@ -18,6 +22,19 @@ function nextName(prefix: string, existingNames: string[]): string {
     const candidate = `${prefix}${i}`;
     if (!used.has(candidate)) return candidate;
   }
+}
+
+/**
+ * Names a node's components already use, for suggesting the next one.
+ *
+ * FABlib names a submitted node's components ``<node>-<name>`` (``vm1-nic1``),
+ * while the add form takes the short name (``nic1``), so both are counted.
+ */
+export function usedComponentNames(node?: { name: string; components: Array<{ name: string }> } | null): string[] {
+  if (!node) return [];
+  const prefix = `${node.name}-`;
+  return node.components.flatMap((c) =>
+    c.name.startsWith(prefix) ? [c.name, c.name.slice(prefix.length)] : [c.name]);
 }
 
 interface DragHandleProps {
@@ -522,6 +539,7 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
                 sliceData={sliceData}
                 sliceName={sliceName}
                 loading={loading}
+                sites={sites}
                 onSubmit={async (data) => {
                   const result = await apiCall(() => api.addNetwork(sliceName, data));
                   if (result) {
@@ -538,6 +556,7 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
                 sliceData={sliceData}
                 sliceName={sliceName}
                 loading={loading}
+                sites={sites}
                 onSubmit={async (data) => {
                   const result = await apiCall(() => api.addNetwork(sliceName, data));
                   if (result) {
@@ -631,6 +650,7 @@ export default React.memo(function EditorPanel({ sliceData, sliceName, onSliceUp
                 loading={loading}
                 isDraft={isDraft}
                 sliceName={sliceName}
+                sites={sites}
                 onSliceUpdated={onSliceUpdated}
                 onDelete={async () => {
                   const ifaceCount = selectedNetwork.interfaces.length;
@@ -1338,6 +1358,8 @@ function HostComboBox({ hosts, hostsLoading, value, onChange, disabled, cores, r
 
 
 // --- Node Form (add + edit) ---
+const MODIFIABLE_SLICE_STATES = new Set(['StableOK', 'ModifyOK']);
+
 function NodeForm({
   mode, node, sites, images, componentModels, sliceName, loading,
   sliceData, vmTemplates = [], onSubmit, onDelete, onAddComponent, onDeleteComponent, onAddFabnet, onSaveVmTemplate,
@@ -1403,8 +1425,17 @@ function NodeForm({
     return 'nic';
   }, []);
   const [compModel, setCompModel] = useState('NIC_Basic');
-  const existingCompNames = node?.components.map((c) => c.name) ?? [];
+  const existingCompNames = usedComponentNames(node);
   const [compName, setCompName] = useState(() => nextName(compPrefix('NIC_Basic'), existingCompNames));
+  // Re-suggest when another node is selected or its components change (an
+  // add, a refresh after submit), unless the name typed is still free.
+  const existingCompKey = `${node?.name ?? ''}|${existingCompNames.join(',')}`;
+  useEffect(() => {
+    setCompName((current) => (current && !existingCompNames.includes(current)
+      ? current
+      : nextName(compPrefix(compModel), existingCompNames)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [existingCompKey]);
 
   // Components to add with node in add mode
   const [pendingComponents, setPendingComponents] = useState<Array<{ name: string; model: string }>>([]);
@@ -1474,6 +1505,12 @@ function NodeForm({
 
   const isLocked = sliceData?.state !== undefined && sliceData.state !== 'Draft';
   const isNodeActive = node?.reservation_state === 'Active';
+  // A provisioned VM cannot be resized or moved, but components and networks
+  // can be added or removed; the change applies when the slice is submitted
+  // again (a FABRIC modify). Another member's slice stays read-only.
+  const canModify = isLocked && !sliceData?.read_only && MODIFIABLE_SLICE_STATES.has(sliceData?.state || '');
+  const canManageKeys = isLocked && !sliceData?.read_only && !!sliceData?.id && !!node?.management_ip;
+  const [sshKeyOpen, setSshKeyOpen] = useState(false);
 
   const [nodeTab, setNodeTab] = useState<'edit' | 'components' | 'boot'>('edit');
 
@@ -1481,6 +1518,21 @@ function NodeForm({
   useEffect(() => {
     setNodeTab('edit');
   }, [node?.name, mode]);
+
+  const fabnetButtons = onAddFabnet && node && (
+    <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+      <Tooltip text="Attach FABNetv4 using FABlib's per-node helper. Best for multi-site routed connectivity.">
+        <button disabled={loading} onClick={() => onAddFabnet('IPv4')} style={{ flex: 1 }}>
+          Add FABNetv4
+        </button>
+      </Tooltip>
+      <Tooltip text="Attach FABNetv6 using FABlib's per-node helper.">
+        <button disabled={loading} onClick={() => onAddFabnet('IPv6')} style={{ flex: 1 }}>
+          Add FABNetv6
+        </button>
+      </Tooltip>
+    </div>
+  );
 
   // --- Add mode: plain form, no tabs ---
   if (mode === 'add') {
@@ -1587,7 +1639,7 @@ function NodeForm({
             <label><Tooltip text="Hardware type to attach">Add Component</Tooltip></label>
             <InAppSelect value={compModel} onChange={(e) => {
               setCompModel(e.target.value);
-              const allNames = [...(node?.components.map((c) => c.name) ?? []), ...pendingComponents.map((c) => c.name)];
+              const allNames = [...usedComponentNames(node), ...pendingComponents.map((c) => c.name)];
               setCompName(nextName(compPrefix(e.target.value), allNames));
             }} style={{ marginBottom: 4 }} data-testid="node-component-model-select">
               {componentModels.map((c) => (
@@ -1608,7 +1660,7 @@ function NodeForm({
                 data-testid="node-component-add"
                 onClick={() => {
                   setPendingComponents([...pendingComponents, { name: compName, model: compModel }]);
-                  const allNames = [...(node?.components.map((c) => c.name) ?? []), ...pendingComponents.map((c) => c.name), compName];
+                  const allNames = [...usedComponentNames(node), ...pendingComponents.map((c) => c.name), compName];
                   setCompName(nextName(compPrefix(compModel), allNames));
                 }}
               >
@@ -1711,6 +1763,36 @@ function NodeForm({
                   <span className="readonly-label">Mgmt IP</span>
                   <span className="readonly-value">{node.management_ip}</span>
                 </div>
+              )}
+              {canManageKeys && (
+                <Tooltip text="Add or remove a collaborator's SSH key on this VM">
+                  <button
+                    style={{ width: '100%', marginTop: 8 }}
+                    disabled={loading}
+                    onClick={() => setSshKeyOpen(true)}
+                    data-testid="editor-node-ssh-keys"
+                  >
+                    SSH Key Access…
+                  </button>
+                </Tooltip>
+              )}
+              {canModify && (
+                <>
+                  <div className="editor-section-divider" />
+                  <div style={{ fontSize: 11, color: 'var(--fabric-text-muted)', marginBottom: 8 }} data-testid="editor-node-modify-hint">
+                    This VM is provisioned, so its size and site are fixed. You can still add components (Components
+                    tab) and networks; they are created when you submit the slice again.
+                  </div>
+                  {fabnetButtons}
+                  {onDelete && (
+                    <>
+                      <div className="editor-section-divider" />
+                      <button className="danger-btn" disabled={loading} onClick={onDelete}>
+                        Delete Node
+                      </button>
+                    </>
+                  )}
+                </>
               )}
             </>
           ) : (
@@ -1823,20 +1905,7 @@ function NodeForm({
                   </Tooltip>
                 )}
               </div>
-              {onAddFabnet && node && (
-                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
-                  <Tooltip text="Attach FABNetv4 using FABlib's per-node helper. Best for multi-site routed connectivity.">
-                    <button disabled={loading} onClick={() => onAddFabnet('IPv4')} style={{ flex: 1 }}>
-                      Add FABNetv4
-                    </button>
-                  </Tooltip>
-                  <Tooltip text="Attach FABNetv6 using FABlib's per-node helper.">
-                    <button disabled={loading} onClick={() => onAddFabnet('IPv6')} style={{ flex: 1 }}>
-                      Add FABNetv6
-                    </button>
-                  </Tooltip>
-                </div>
-              )}
+              {fabnetButtons}
 
               {onDelete && (
                 <>
@@ -1864,7 +1933,7 @@ function NodeForm({
                 <div key={comp.name} className="component-row">
                   <span className="component-row-name">{comp.name}</span>
                   <span className="component-row-model">{comp.model}</span>
-                  {!isLocked && (
+                  {(!isLocked || canModify) && (
                     <button
                       className="component-row-delete"
                       onClick={() => onDeleteComponent?.(comp.name)}
@@ -1879,12 +1948,12 @@ function NodeForm({
             </div>
           )}
 
-          {!isLocked && (
+          {(!isLocked || canModify) && (
             <div className="form-group" style={{ marginTop: 8 }} data-help-id="editor.comp.model">
               <label><Tooltip text="Hardware type to attach">Add Component</Tooltip></label>
               <InAppSelect value={compModel} onChange={(e) => {
                 setCompModel(e.target.value);
-                const curCompNames = node?.components.map((c) => c.name) ?? [];
+                const curCompNames = usedComponentNames(node);
                 setCompName(nextName(compPrefix(e.target.value), curCompNames));
               }} style={{ marginBottom: 4 }}>
                 {componentModels.map((c) => (
@@ -1903,7 +1972,7 @@ function NodeForm({
                   disabled={!compName || loading}
                   onClick={() => {
                     onAddComponent?.({ name: compName, model: compModel });
-                    const updatedNames = [...(node?.components.map((c) => c.name) ?? []), compName];
+                    const updatedNames = [...usedComponentNames(node), compName];
                     setCompName(nextName(compPrefix(compModel), updatedNames));
                   }}
                 >
@@ -1918,6 +1987,15 @@ function NodeForm({
       {/* Boot Config tab */}
       {nodeTab === 'boot' && node && (
         <BootConfigSection sliceName={sliceName} nodeName={node.name} loading={loading} isLocked={isLocked} isNodeActive={isNodeActive} />
+      )}
+
+      {sshKeyOpen && node && sliceData?.id && (
+        <SshKeyModal
+          sliceId={sliceData.id}
+          sliceName={sliceData.name || sliceName}
+          nodeNames={[node.name]}
+          onClose={() => setSshKeyOpen(false)}
+        />
       )}
     </>
   );
@@ -2339,18 +2417,21 @@ function formatSize(bytes: number): string {
 
 // --- Network Form (add only) ---
 function NetworkForm({
-  mode, defaultLayer, sliceData, sliceName, loading, onSubmit,
+  mode, defaultLayer, sliceData, sliceName, loading, sites, onSubmit,
 }: {
   mode: 'add';
   defaultLayer: 'L2' | 'L3';
   sliceData: SliceData | null;
   sliceName: string;
   loading: boolean;
+  sites: SiteInfo[];
   onSubmit: (data: {
     name: string; type: string; interfaces: string[];
     subnet?: string; gateway?: string; ip_mode?: string;
     interface_ips?: Record<string, string>;
     vlan?: string;
+    bandwidth?: number;
+    route_hops?: string[];
   }) => void;
 }) {
   const defaultNetName = sliceData
@@ -2365,6 +2446,8 @@ function NetworkForm({
   const [ipMode, setIpMode] = useState<'none' | 'auto' | 'config'>('auto');
   const [interfaceIps, setInterfaceIps] = useState<Record<string, string>>({});
   const [vlan, setVlan] = useState('');
+  const [bandwidthGbps, setBandwidthGbps] = useState(10);
+  const [routeHops, setRouteHops] = useState<string[]>([]);
 
   const l2Types = ['L2Bridge', 'L2STS', 'L2PTP'];
   const l3Types = ['IPv4', 'IPv6', 'IPv4Ext', 'IPv6Ext', 'L3VPN'];
@@ -2401,6 +2484,25 @@ function NetworkForm({
     }
   }
 
+  const ifaceSiteMap: Record<string, string> = {};
+  for (const node of sliceData?.nodes ?? []) {
+    for (const iface of node.interfaces ?? []) {
+      ifaceSiteMap[iface.name] = node.site;
+    }
+  }
+  for (const fp of sliceData?.facility_ports ?? []) {
+    for (const iface of fp.interfaces ?? []) {
+      ifaceSiteMap[iface.name] = fp.site;
+    }
+  }
+
+  const endpointSites = selectedIfaces.map((ifaceName) => ifaceSiteMap[ifaceName] || '').filter(Boolean);
+  const ptpReady = netType === 'L2PTP' && selectedIfaces.length === 2 && endpointSites.length === 2 && endpointSites[0] !== endpointSites[1];
+  const routeHopOptions = sites
+    .map((site) => site.name)
+    .filter((siteName) => !endpointSites.includes(siteName));
+
+
   return (
     <>
       <div className="editor-section-label" data-testid="network-form-title">Add {layer} Network</div>
@@ -2423,9 +2525,11 @@ function NetworkForm({
             setSubnet('192.168.1.0/24');
             setGateway('');
             setIpMode('auto');
+            setBandwidthGbps(10);
           } else {
             setSubnet('');
             setIpMode('auto');
+            setRouteHops([]);
           }
         }} data-testid="network-type-select">
           {types.map((t) => <option key={t} value={t}>{typeLabels[t] || t}</option>)}
@@ -2512,7 +2616,71 @@ function NetworkForm({
               )}
             </>
           )}
+
+          {netType === 'L2PTP' && (
+            <>
+              <div className="form-group">
+                <label><Tooltip text="Requested point-to-point link bandwidth in Gbps">Bandwidth (Gbps)</Tooltip></label>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={bandwidthGbps}
+                  onChange={(e) => setBandwidthGbps(Math.max(1, Number(e.target.value) || 1))}
+                />
+              </div>
+
+              {ptpReady ? (
+                <>
+                  <div className="form-group">
+                    <label><Tooltip text="Ordered intermediate sites for L2PTP route selection">Route hops (ordered)</Tooltip></label>
+                    <InAppSelect
+                      multiple
+                      value={routeHops}
+                      onChange={(e) => setRouteHops(Array.from(e.target.selectedOptions, (option) => option.value))}
+                    >
+                      {routeHopOptions.map((siteName) => <option key={siteName} value={siteName}>{siteName}</option>)}
+                    </InAppSelect>
+                  </div>
+                  {routeHops.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 }}>
+                      {routeHops.map((hop, index) => (
+                        <div key={`${hop}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ minWidth: 20, color: 'var(--fabric-text-muted)', fontSize: 11 }}>{index + 1}.</span>
+                          <span style={{ flex: 1 }}>{hop}</span>
+                          <button type="button" disabled={index === 0} onClick={() => setRouteHops((prev) => {
+                            const next = [...prev];
+                            [next[index - 1], next[index]] = [next[index], next[index - 1]];
+                            return next;
+                          })}>↑</button>
+                          <button type="button" disabled={index === routeHops.length - 1} onClick={() => setRouteHops((prev) => {
+                            const next = [...prev];
+                            [next[index], next[index + 1]] = [next[index + 1], next[index]];
+                            return next;
+                          })}>↓</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ fontSize: 11, color: 'var(--fabric-text-muted)', marginBottom: 8 }}>
+                  L2PTP options activate when exactly two interfaces on different sites are selected.
+                </div>
+              )}
+            </>
+          )}
         </>
+      )}
+
+      {netType !== 'L2Bridge' && (
+        <BackbonePaths
+          sites={endpointSites}
+          selectable={ptpReady}
+          bandwidth={bandwidthGbps}
+          routeHops={routeHops}
+          onSelectRoute={setRouteHops}
+        />
       )}
 
       <div className="form-actions">
@@ -2527,6 +2695,7 @@ function NetworkForm({
             ...(layer === 'L2' && subnet ? { subnet, gateway: gateway || undefined, ip_mode: ipMode } : {}),
             ...(layer === 'L2' && ipMode === 'config' ? { interface_ips: interfaceIps } : {}),
             ...(layer === 'L2' && vlan ? { vlan } : {}),
+            ...(layer === 'L2' && netType === 'L2PTP' ? { bandwidth: bandwidthGbps, route_hops: routeHops } : {}),
           })}
         >
           Add Network
@@ -3383,13 +3552,14 @@ function L3ConfigEditor({
 
 // --- Network read-only view (existing networks) ---
 function NetworkReadOnlyView({
-  network, sliceData, loading, isDraft, sliceName, onSliceUpdated, onDelete,
+  network, sliceData, loading, isDraft, sliceName, sites, onSliceUpdated, onDelete,
 }: {
   network: SliceNetwork;
   sliceData: SliceData | null;
   loading: boolean;
   isDraft: boolean;
   sliceName: string;
+  sites: SiteInfo[];
   onSliceUpdated: (data: SliceData) => void;
   onDelete: () => void;
 }) {
@@ -3416,6 +3586,8 @@ function NetworkReadOnlyView({
   const [error, setError] = useState('');
   const [selectedIfaces, setSelectedIfaces] = useState<string[]>(() => network.interfaces.map(i => i.name));
   const [networkVlan, setNetworkVlan] = useState('');
+  const [ptpBandwidth, setPtpBandwidth] = useState<number>(typeof network.bandwidth === 'number' ? network.bandwidth : 10);
+  const [ptpRouteHops, setPtpRouteHops] = useState<string[]>(network.route_hops || []);
 
   // Reset local state when selected network changes
   useEffect(() => {
@@ -3436,8 +3608,10 @@ function NetworkReadOnlyView({
     setSelectedIfaces(network.interfaces.map(i => i.name));
     const firstVlan = network.interfaces.find(i => i.vlan)?.vlan || '';
     setNetworkVlan(firstVlan);
+    setPtpBandwidth(typeof network.bandwidth === 'number' ? network.bandwidth : 10);
+    setPtpRouteHops(network.route_hops || []);
     setError('');
-  }, [network.name, network.subnet, network.gateway, network.interfaces]);
+  }, [network.name, network.subnet, network.gateway, network.interfaces, network.bandwidth, network.route_hops]);
 
   const hasChanges = ipMode !== derivedMode || subnet !== (network.subnet || '') || gateway !== (network.gateway || '');
   const currentVlan = network.interfaces.find(i => i.vlan)?.vlan || '';
@@ -3445,6 +3619,29 @@ function NetworkReadOnlyView({
   const selectedIfaceNames = [...selectedIfaces].sort().join('|');
   const hasMembershipChanges = currentIfaceNames !== selectedIfaceNames;
   const hasVlanChanges = networkVlan !== currentVlan;
+
+  const ifaceSiteMap: Record<string, string> = {};
+  for (const node of sliceData?.nodes ?? []) {
+    for (const iface of node.interfaces ?? []) {
+      ifaceSiteMap[iface.name] = node.site;
+    }
+  }
+  for (const fp of sliceData?.facility_ports ?? []) {
+    for (const iface of fp.interfaces ?? []) {
+      ifaceSiteMap[iface.name] = fp.site;
+    }
+  }
+
+  const endpointSites = selectedIfaces.map((ifaceName) => ifaceSiteMap[ifaceName] || '').filter(Boolean);
+  const ptpReady = network.type === 'L2PTP' && selectedIfaces.length === 2 && endpointSites.length === 2 && endpointSites[0] !== endpointSites[1];
+  const routeHopOptions = sites
+    .map((site) => site.name)
+    .filter((siteName) => !endpointSites.includes(siteName));
+  const currentRouteHopKey = (network.route_hops || []).join('|');
+  const selectedRouteHopKey = ptpRouteHops.join('|');
+  const currentBandwidth = typeof network.bandwidth === 'number' ? network.bandwidth : null;
+  const hasPtpChanges = network.type === 'L2PTP' && (currentBandwidth !== ptpBandwidth || currentRouteHopKey !== selectedRouteHopKey);
+
 
   const allNetworkableIfaces = (() => {
     const rows: Array<{ name: string; label: string; attachedTo: string; kind: 'node' | 'facility-port' }> = [];
@@ -3496,6 +3693,7 @@ function NetworkReadOnlyView({
       const result = await api.updateNetwork(sliceName, network.name, {
         interfaces: selectedIfaces,
         ...(networkVlan ? { vlan: networkVlan } : {}),
+        ...(network.type === 'L2PTP' ? { bandwidth: ptpBandwidth, route_hops: ptpRouteHops } : {}),
       });
       onSliceUpdated(result);
     } catch (e: any) {
@@ -3520,6 +3718,21 @@ function NetworkReadOnlyView({
         <span className="readonly-label">Layer</span>
         <span className="readonly-value">{network.layer}</span>
       </div>
+      {typeof network.bandwidth === 'number' && (
+        <div className="readonly-field">
+          <span className="readonly-label">Bandwidth</span>
+          <span className="readonly-value">{network.bandwidth} Gbps</span>
+        </div>
+      )}
+      {network.route_hops && network.route_hops.length > 0 && (
+        <div className="readonly-field">
+          <span className="readonly-label">Route Hops</span>
+          <span className="readonly-value">{network.route_hops.join(' → ')}</span>
+        </div>
+      )}
+      {network.type !== 'L2Bridge' && !(isDraft && network.type === 'L2PTP') && (
+        <BackbonePaths sites={endpointSites} />
+      )}
 
       {isDraft && (
         <>
@@ -3556,9 +3769,70 @@ function NetworkReadOnlyView({
               <input type="text" value={networkVlan} onChange={(e) => setNetworkVlan(e.target.value)} placeholder="Auto" />
             </div>
           )}
+          {isL2 && network.type === 'L2PTP' && (
+            <>
+              <div className="form-group">
+                <label><Tooltip text="Requested point-to-point link bandwidth in Gbps">Bandwidth (Gbps)</Tooltip></label>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={ptpBandwidth}
+                  onChange={(e) => setPtpBandwidth(Math.max(1, Number(e.target.value) || 1))}
+                />
+              </div>
+              {ptpReady ? (
+                <>
+                  <div className="form-group">
+                    <label><Tooltip text="Ordered intermediate sites for L2PTP route selection">Route hops (ordered)</Tooltip></label>
+                    <InAppSelect
+                      multiple
+                      value={ptpRouteHops}
+                      onChange={(e) => setPtpRouteHops(Array.from(e.target.selectedOptions, (option) => option.value))}
+                    >
+                      {routeHopOptions.map((siteName) => <option key={siteName} value={siteName}>{siteName}</option>)}
+                    </InAppSelect>
+                  </div>
+                  {ptpRouteHops.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 }}>
+                      {ptpRouteHops.map((hop, index) => (
+                        <div key={`${hop}-${index}`} style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span style={{ minWidth: 20, color: 'var(--fabric-text-muted)', fontSize: 11 }}>{index + 1}.</span>
+                          <span style={{ flex: 1 }}>{hop}</span>
+                          <button type="button" disabled={index === 0} onClick={() => setPtpRouteHops((prev) => {
+                            const next = [...prev];
+                            [next[index - 1], next[index]] = [next[index], next[index - 1]];
+                            return next;
+                          })}>↑</button>
+                          <button type="button" disabled={index === ptpRouteHops.length - 1} onClick={() => setPtpRouteHops((prev) => {
+                            const next = [...prev];
+                            [next[index], next[index + 1]] = [next[index + 1], next[index]];
+                            return next;
+                          })}>↓</button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div style={{ fontSize: 11, color: 'var(--fabric-text-muted)', marginBottom: 8 }}>
+                  L2PTP options activate when exactly two interfaces on different sites are selected.
+                </div>
+              )}
+              {ptpReady && (
+                <BackbonePaths
+                  sites={endpointSites}
+                  selectable
+                  bandwidth={ptpBandwidth}
+                  routeHops={ptpRouteHops}
+                  onSelectRoute={setPtpRouteHops}
+                />
+              )}
+            </>
+          )}
           <button
             className="primary-btn"
-            disabled={loading || membershipSaving || (!hasMembershipChanges && !hasVlanChanges)}
+            disabled={loading || membershipSaving || (!hasMembershipChanges && !hasVlanChanges && !hasPtpChanges)}
             onClick={handleSaveMembership}
             style={{ marginBottom: 8 }}
           >
@@ -3673,10 +3947,71 @@ function NetworkReadOnlyView({
         </>
       )}
 
+      {isExtNetworkType(network.type) && !sliceData?.read_only && (
+        <ExtPublicIpSection
+          network={network}
+          sliceId={sliceData?.id || ''}
+          isDraft={isDraft}
+          onSliceUpdated={onSliceUpdated}
+        />
+      )}
+
+      {!sliceData?.read_only && (
+        <>
+          <div className="editor-section-divider" />
+          <button className="danger-btn" disabled={loading} onClick={onDelete}>
+            Delete Network
+          </button>
+        </>
+      )}
+    </>
+  );
+}
+
+// Public IPs on a FABNetv4Ext/FABNetv6Ext network: the same dialog the
+// right-click menu opens, reachable from the editor too.
+function ExtPublicIpSection({ network, sliceId, isDraft, onSliceUpdated }: {
+  network: SliceNetwork;
+  sliceId: string;
+  isDraft: boolean;
+  onSliceUpdated: (data: SliceData) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const publicIps = network.public_ips || [];
+  return (
+    <>
       <div className="editor-section-divider" />
-      <button className="danger-btn" disabled={loading} onClick={onDelete}>
-        Delete Network
-      </button>
+      <div className="editor-section-label">
+        <Tooltip text="An Ext network is only reachable from the Internet once public IPs are requested and put on the VMs">Public IPs</Tooltip>
+      </div>
+      {isDraft || !sliceId ? (
+        <div style={{ fontSize: 11, color: 'var(--fabric-text-muted)', marginBottom: 8 }}>
+          Public IPs can be requested once the slice is submitted.
+        </div>
+      ) : (
+        <>
+          <div className="readonly-field" data-testid="editor-public-ips">
+            <span className="readonly-label">Granted</span>
+            <span className="readonly-value">{publicIps.length ? publicIps.join(', ') : 'None yet'}</span>
+          </div>
+          <button
+            className="primary"
+            style={{ width: '100%', marginTop: 4 }}
+            data-testid="editor-public-ips-button"
+            onClick={() => setOpen(true)}
+          >
+            {publicIps.length ? 'Manage Public IPs…' : 'Request Public IPs…'}
+          </button>
+        </>
+      )}
+      {open && (
+        <PublicIpModal
+          sliceId={sliceId}
+          networkName={network.name}
+          onClose={() => setOpen(false)}
+          onSliceChanged={onSliceUpdated}
+        />
+      )}
     </>
   );
 }

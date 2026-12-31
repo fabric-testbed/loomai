@@ -292,3 +292,16 @@ def test_attach_with_valid_ticket_accepts(client, monkeypatch):
         ws.send_text('{"type":"resize","cols":80,"rows":24}')
         data = ws.receive_text()
         assert isinstance(data, str)
+
+
+def test_an_agent_cannot_create_a_terminal(tmp_path, monkeypatch):
+    # A shell as the backend's user would step around the credential boundary
+    from app.request_actor import ActorMiddleware
+
+    monkeypatch.setenv("FABRIC_STORAGE_DIR", str(tmp_path))
+    app = FastAPI()
+    app.add_middleware(ActorMiddleware)
+    app.include_router(term_routes.router)
+    with TestClient(app) as c:
+        r = c.post("/api/terminals", json={"type": "local"}, headers={"X-LoomAI-Actor": "agent"})
+    assert r.status_code == 403

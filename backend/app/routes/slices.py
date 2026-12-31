@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from app import onboarding_metrics as _onboarding
 from app import telemetry as _telemetry
 from app import project_slices
+from app.find_slot import slot_windows
 from app.fablib_manager import get_fablib
 from app.fablib_executor import run_in_fablib_pool
 from app.fabric_call_manager import get_call_manager
@@ -148,6 +149,9 @@ _draft_site_groups: dict[str, dict[str, str]] = {}
 _draft_ip_hints: dict[str, dict[str, dict[str, dict]]] = {}
 # Track L3 config for FABNet networks: slice_name -> {net_name -> config_dict}
 _draft_l3_config: dict[str, dict[str, dict]] = {}
+# Track deferred L2 settings (for networks created before both interfaces exist).
+# slice_name -> {net_name -> {bandwidth?: int, route_hops?: list[str]}}
+_draft_l2_settings: dict[str, dict[str, dict[str, Any]]] = {}
 # Track which project a draft belongs to
 _draft_project_id: dict[str, str] = {}
 # Track an explicit requested lease duration for a draft until submit.
@@ -187,9 +191,97 @@ def _slice_lock(name: str) -> threading.RLock:
         return lock
 
 
+def _private_slice_copy(slice_obj: Any) -> Any:
+    """Build a copy of a submitted slice, fresh from FABRIC, that no other reader shares.
+
+    Two things are shared between FABlib slice objects and both let another
+    reader's ``get_slice`` (the sliver poll, the slice list) drop an edit:
+
+    - FABlib's slice cache: ``get_slice`` returns the cached object after
+      ``update()``, which reloads it. A ``Slice`` built directly (not through
+      ``Slice.get_slice``) never enters the cache.
+    - FIM's in-memory graph store, keyed by graph id: every load of the same
+      slice model uses the model's graph id, so reloading *any* object for the
+      slice replaces the graph the edited object reads. The copy's topology is
+      loaded under its own graph id.
+
+    Objects that are not FABlib slices (no ``sm_slice``) are returned as is.
+    Raises when the copy cannot be built: editing the shared object instead
+    would lose the edit at the next poll.
+    """
+    sm_slice = getattr(slice_obj, "sm_slice", None)
+    if sm_slice is None:
+        return slice_obj
+    import uuid as _uuid
+
+    from fabrictestbed_extensions.fablib.slice import Slice
+    from fim.user.topology import ExperimentTopology
+
+    manager = (
+        slice_obj.get_fablib_manager()
+        if hasattr(slice_obj, "get_fablib_manager") else get_fablib()
+    )
+    user_only = getattr(slice_obj, "user_only", True)
+    dtos = manager.get_manager().list_slices(
+        slice_id=sm_slice.slice_id, as_self=user_only, return_fmt="dto",
+    )
+    if not dtos or not getattr(dtos[0], "model", None):
+        raise RuntimeError("FABRIC returned no topology for the slice")
+    copy = Slice(fablib_manager=manager, sm_slice=sm_slice, user_only=user_only)
+    topology = ExperimentTopology()
+    topology.load(graph_string=dtos[0].model, new_graph_id=str(_uuid.uuid4()))
+    # What Slice.update_topology() does after loading, on our own graph.
+    copy.topology = topology
+    copy._topology_dirty = True
+    copy.get_nodes()
+    copy.get_facilities()
+    copy.get_network_services()
+    copy.get_interfaces(refresh=True)
+    copy._topology_dirty = False
+    try:
+        copy.update_slivers()
+    except Exception:
+        logger.debug("Could not load slivers for the edit copy", exc_info=True)
+    return copy
+
+
+def _take_private_edit_copy(name: str) -> None:
+    """Before the first edit of a loaded slice, hold a copy no other reader shares.
+
+    Called under the slice lock. Once the slice is dirty the held object is
+    already private, so this runs once per editing session. If the copy cannot
+    be built the edit is refused (503) rather than made on a shared object,
+    where the next poll would silently drop it.
+    """
+    if not _is_draft(name) or _is_new_draft(name) or name in _draft_dirty:
+        return
+    held = _get_draft(name)
+    try:
+        copy = _private_slice_copy(held)
+    except Exception as exc:
+        logger.warning("Could not prepare '%s' for editing", name, exc_info=True)
+        raise HTTPException(status_code=503, detail={
+            "code": "SLICE_EDIT_UNAVAILABLE",
+            "message": (
+                f"Could not load '{name}' from FABRIC to edit it: "
+                f"{_sanitize_fabric_submit_error(exc)}. Nothing was changed; try again."
+            ),
+        })
+    if copy is held:
+        return
+    with _draft_lock:
+        if _draft_slices.get(name) is held:
+            _draft_slices[name] = copy
+
+
 def _locked_slice_route(mark_dirty: bool):
     """Decorator for sync slice routes: hold the slice lock around the handler
     and, for topology mutations, mark the draft dirty on success.
+
+    The first mutation of a loaded (submitted) slice swaps the held object for a
+    private copy that shares neither FABlib's slice cache nor FIM's graph
+    (``_take_private_edit_copy``), so another reader's ``get_slice`` cannot drop
+    the edit; if no copy can be built the edit is refused.
 
     The wrapper keeps the handler's signature (FastAPI resolves parameters
     through ``__wrapped__``), so route declarations are unchanged.
@@ -200,6 +292,8 @@ def _locked_slice_route(mark_dirty: bool):
             raw_name = kwargs["slice_name"] if "slice_name" in kwargs else args[0]
             name = _resolve_slice_name(raw_name)
             with _slice_lock(name):
+                if mark_dirty:
+                    _take_private_edit_copy(name)
                 result = fn(*args, **kwargs)
                 if mark_dirty and _is_draft(name):
                     with _draft_lock:
@@ -256,7 +350,7 @@ def _clear_in_memory_drafts() -> None:
     with _draft_lock:
         for store in (
             _draft_slices, _draft_is_new, _draft_site_groups, _draft_ip_hints,
-            _draft_l3_config, _draft_project_id, _draft_lease_hours,
+            _draft_l3_config, _draft_l2_settings, _draft_project_id, _draft_lease_hours,
         ):
             store.clear()
     try:
@@ -1075,6 +1169,7 @@ def _pop_draft(name: str) -> tuple[Any | None, bool]:
         _draft_site_groups.pop(name, None)
         _draft_ip_hints.pop(name, None)
         _draft_l3_config.pop(name, None)
+        _draft_l2_settings.pop(name, None)
         _draft_project_id.pop(name, None)
         _draft_lease_hours.pop(name, None)
         _draft_dirty.discard(name)
@@ -1282,6 +1377,8 @@ class CreateNetworkRequest(BaseModel):
     ip_mode: str = "none"             # "auto" | "config" | "none"
     interface_ips: Dict[str, str] = {} # {"node1-nic1-p1": "10.0.0.1"}
     vlan: Optional[str] = None        # VLAN tag for L2 networks (omit for auto)
+    bandwidth: Optional[int] = Field(default=None, ge=1)  # Gbps (L2)
+    route_hops: Optional[List[str]] = None  # Ordered intermediate site names (L2PTP ERO)
 
 
 class PostBootConfigRequest(BaseModel):
@@ -1523,8 +1620,15 @@ def _list_slices_sync() -> list[dict[str, Any]]:
     # For registry entries NOT in fast results (stale), use the registry's
     # last known state. Only query by UUID lazily when the user selects
     # the slice (via refresh endpoint), not on every poll.
+    #
+    # Not for an agent under an agent token: the Orchestrator answered with only
+    # the slices in its scope, so the registry entries it left out are the
+    # user's slices, not dead ones. They stay out of the agent's view and are
+    # not marked Dead.
+    from app import agent_tokens
+    agent_view = agent_tokens.active_for_request()
     stale_results: list[dict[str, Any]] = []
-    for name, entry in registry.items():
+    for name, entry in ({} if agent_view else registry).items():
         if name in fast_names:
             continue
         if entry.get("uuid"):
@@ -2955,7 +3059,7 @@ async def check_slice_availability(
         logger.warning("check-availability failed for '%s': %s", slice_name, e, exc_info=True)
         raise HTTPException(status_code=500, detail=f"Availability check failed: {e}")
 
-    slots = result.get("slots", [])
+    slots = slot_windows(result)
     now = datetime.now(timezone.utc)
 
     # Determine if the first slot starts within 5 minutes (effectively "now")
@@ -4017,7 +4121,40 @@ def add_network(slice_name: str, req: CreateNetworkRequest) -> dict[str, Any]:
                         iface.set_mode("config")
                         iface.set_ip_addr(addr=req.interface_ips[iface_name])
 
+            normalized_hops = _normalize_route_hops(req.route_hops)
+            if req.type == "L2PTP" and len(ifaces) == 2:
+                _ensure_l2ptp_dedicated_nics(slice_obj, ifaces)
+
+            if req.bandwidth is not None or normalized_hops is not None:
+                _apply_l2_network_settings(
+                    slice_name=slice_name,
+                    slice_obj=slice_obj,
+                    net=net,
+                    req_type=req.type,
+                    bandwidth=req.bandwidth,
+                    route_hops=normalized_hops,
+                    allow_defer_route_hops=True,
+                )
+
+                # Until both interfaces exist, keep bandwidth and hops pending so they are
+                # re-applied (to every interface) when the second one is attached.
+                pending_settings: dict[str, Any] = {}
+                if len(ifaces) != 2:
+                    if req.bandwidth is not None:
+                        pending_settings["bandwidth"] = int(req.bandwidth)
+                    if normalized_hops is not None:
+                        pending_settings["route_hops"] = normalized_hops
+
+                if pending_settings:
+                    _store_pending_l2_settings(slice_name, req.name, pending_settings)
+                else:
+                    _clear_pending_l2_settings(slice_name, req.name)
+
         return _serialize(slice_obj, dirty=True)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -4029,6 +4166,8 @@ class UpdateNetworkRequest(BaseModel):
     interface_ips: Dict[str, str] = {}
     interfaces: Optional[List[str]] = None
     vlan: Optional[str] = None
+    bandwidth: Optional[int] = Field(default=None, ge=1)  # Gbps (L2)
+    route_hops: Optional[List[str]] = None  # Ordered intermediate site names (L2PTP ERO)
 
 
 def _resolve_slice_interface(slice_obj, iface_name: str):
@@ -4072,6 +4211,149 @@ def _set_network_interfaces(net, target_ifaces: list) -> None:
                 net.add_interface(iface)
             elif hasattr(net, "_interfaces"):
                 net._interfaces.append(iface)
+
+
+def _normalize_route_hops(route_hops: list[str] | None) -> list[str] | None:
+    if route_hops is None:
+        return None
+    normalized: list[str] = []
+    for hop in route_hops:
+        hop_name = str(hop or "").strip().upper()
+        if hop_name:
+            normalized.append(hop_name)
+    return normalized
+
+
+def _iface_component_model(slice_obj: Any, iface: Any) -> str:
+    try:
+        comp = iface.get_component()
+        if comp is not None:
+            model = comp.get_model()
+            if model:
+                return str(model)
+    except Exception:
+        pass
+
+    iface_name = _interface_name(iface)
+    if not iface_name:
+        return ""
+
+    try:
+        for node in slice_obj.get_nodes() or []:
+            for comp in node.get_components() or []:
+                for comp_iface in comp.get_interfaces() or []:
+                    if _interface_name(comp_iface) == iface_name:
+                        model = comp.get_model() if hasattr(comp, "get_model") else ""
+                        return str(model or "")
+    except Exception:
+        pass
+    return ""
+
+
+def _ensure_l2ptp_dedicated_nics(slice_obj: Any, ifaces: list[Any]) -> None:
+    for iface in ifaces:
+        iface_name = _interface_name(iface) or "(unknown)"
+        model = _iface_component_model(slice_obj, iface)
+        if not model or model == "NIC_Basic":
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"L2PTP requires dedicated NICs on both endpoints; "
+                    f"interface '{iface_name}' uses '{model or 'unknown'}'."
+                ),
+            )
+
+
+def _store_pending_l2_settings(slice_name: str, net_name: str, settings: dict[str, Any]) -> None:
+    with _draft_lock:
+        per_slice = _draft_l2_settings.setdefault(slice_name, {})
+        per_slice[net_name] = settings
+
+
+def _get_pending_l2_settings(slice_name: str, net_name: str) -> dict[str, Any] | None:
+    with _draft_lock:
+        per_slice = _draft_l2_settings.get(slice_name, {})
+        settings = per_slice.get(net_name)
+        return dict(settings) if isinstance(settings, dict) else None
+
+
+def _clear_pending_l2_settings(slice_name: str, net_name: str) -> None:
+    with _draft_lock:
+        per_slice = _draft_l2_settings.get(slice_name)
+        if not per_slice:
+            return
+        per_slice.pop(net_name, None)
+        if not per_slice:
+            _draft_l2_settings.pop(slice_name, None)
+
+
+def _apply_l2_network_settings(
+    *,
+    slice_name: str,
+    slice_obj: Any,
+    net: Any,
+    req_type: str,
+    bandwidth: int | None,
+    route_hops: list[str] | None,
+    allow_defer_route_hops: bool,
+) -> None:
+    if bandwidth is not None:
+        if not hasattr(net, "set_bandwidth"):
+            raise HTTPException(status_code=422, detail="set_bandwidth is not supported by this FABlib version")
+        try:
+            # fablib applies the bandwidth to the service and to the interfaces attached
+            # *now*; callers keep it pending until both interfaces exist and re-apply.
+            net.set_bandwidth(int(bandwidth))
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid bandwidth: {exc}")
+
+    if route_hops is None:
+        return
+
+    ifaces = list(net.get_interfaces() or [])
+    if len(ifaces) != 2:
+        if allow_defer_route_hops:
+            pending = _get_pending_l2_settings(slice_name, _obj_call(net, "get_name", "")) or {}
+            pending["route_hops"] = route_hops
+            if bandwidth is not None:
+                pending["bandwidth"] = int(bandwidth)
+            _store_pending_l2_settings(slice_name, _obj_call(net, "get_name", ""), pending)
+            return
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"route_hops requires exactly 2 attached interfaces; "
+                f"network has {len(ifaces)}."
+            ),
+        )
+
+    net_type = str(_obj_call(net, "get_type", "") or req_type)
+    if req_type == "L2PTP" or net_type == "L2PTP" or route_hops is not None:
+        _ensure_l2ptp_dedicated_nics(slice_obj, ifaces)
+
+    if not route_hops:
+        # FABlib's set_l2_route_hops ignores an empty list, which would leave an
+        # earlier route in place. Remove the route so FABRIC chooses the path.
+        # Unsetting a route that is not there raises, so only remove one that is.
+        try:
+            fim_net = net.get_fim()
+            if fim_net.get_property("ero") is not None:
+                fim_net.unset_property("ero")
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=f"Could not clear the route hops: {exc}")
+        _clear_pending_l2_settings(slice_name, _obj_call(net, "get_name", ""))
+        return
+
+    if not hasattr(net, "set_l2_route_hops"):
+        raise HTTPException(status_code=422, detail="set_l2_route_hops is not supported by this FABlib version")
+
+    try:
+        net.set_l2_route_hops(hops=route_hops)
+        _clear_pending_l2_settings(slice_name, _obj_call(net, "get_name", ""))
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
 
 @router.put("/slices/{slice_name}/networks/{net_name}")
@@ -4124,9 +4406,43 @@ def update_network(slice_name: str, net_name: str, req: UpdateNetworkRequest) ->
                         iface.set_mode("config")
                         iface.set_ip_addr(addr=req.interface_ips[iface_name])
 
+        net_type = str(net.get_type()) if hasattr(net, "get_type") else ""
+        is_l2 = net_type in _L2_NETWORK_TYPES or net_type.startswith("L2")
+        if is_l2:
+            pending = _get_pending_l2_settings(slice_name, net_name) or {}
+            normalized_hops = _normalize_route_hops(req.route_hops)
+            desired_bandwidth = req.bandwidth if req.bandwidth is not None else pending.get("bandwidth")
+            desired_hops = normalized_hops if req.route_hops is not None else pending.get("route_hops")
+
+            if req.interfaces is not None and net_type == "L2PTP" and len(list(ifaces or [])) == 2:
+                _ensure_l2ptp_dedicated_nics(slice_obj, list(ifaces or []))
+
+            if desired_bandwidth is not None or desired_hops is not None:
+                _apply_l2_network_settings(
+                    slice_name=slice_name,
+                    slice_obj=slice_obj,
+                    net=net,
+                    req_type=net_type,
+                    bandwidth=int(desired_bandwidth) if desired_bandwidth is not None else None,
+                    route_hops=desired_hops,
+                    allow_defer_route_hops=(req.route_hops is None),
+                )
+                if len(list(ifaces or [])) == 2:
+                    _clear_pending_l2_settings(slice_name, net_name)
+                else:
+                    updated_pending: dict[str, Any] = {}
+                    if desired_bandwidth is not None:
+                        updated_pending["bandwidth"] = int(desired_bandwidth)
+                    if desired_hops is not None:
+                        updated_pending["route_hops"] = desired_hops
+                    if updated_pending:
+                        _store_pending_l2_settings(slice_name, net_name, updated_pending)
+
         return _serialize(slice_obj, dirty=True)
     except HTTPException:
         raise
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -4140,6 +4456,7 @@ def remove_network(slice_name: str, net_name: str) -> dict[str, Any]:
         slice_obj = _get_slice_obj(slice_name)
         net = slice_obj.get_network(name=net_name)
         net.delete()
+        _clear_pending_l2_settings(slice_name, net_name)
         return _serialize(slice_obj, dirty=True)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
@@ -4535,12 +4852,49 @@ def _default_fabnet_v4_subnet() -> str:
         return "10.128.0.0/10"
 
 
+def _fim_gateway_value(net: Any, field: str) -> str:
+    """The L3 gateway or subnet FABRIC assigned, read from the FIM model.
+
+    FABlib's ``get_gateway()``/``get_subnet()`` only read it once the network
+    is marked instantiated, which ``post_boot_config()`` does. A network added
+    by a modify that was never followed by post_boot_config gets a placeholder
+    such as ``net1.gateway`` there, although FABRIC already assigned one.
+    """
+    try:
+        gateway = getattr(net.get_fim(), "gateway", None)
+        value = getattr(gateway, field, None) if gateway is not None else None
+    except Exception:
+        return ""
+    return str(value) if value else ""
+
+
+def _is_ip_text(value: Any, *, network: bool) -> bool:
+    import ipaddress
+
+    try:
+        if network:
+            ipaddress.ip_network(str(value), strict=False)
+        else:
+            ipaddress.ip_address(str(value))
+    except ValueError:
+        return False
+    return True
+
+
 def _network_subnet_for_runtime(net: Any) -> str:
-    return str(_obj_call(net, "get_subnet", "") or "")
+    value = str(_obj_call(net, "get_subnet", "") or "")
+    if value and _is_ip_text(value, network=True):
+        return value
+    fim_value = _fim_gateway_value(net, "subnet")
+    return fim_value if fim_value and _is_ip_text(fim_value, network=True) else value
 
 
 def _network_gateway_for_runtime(net: Any) -> str:
-    return str(_obj_call(net, "get_gateway", "") or "")
+    value = str(_obj_call(net, "get_gateway", "") or "")
+    if value and _is_ip_text(value, network=False):
+        return value
+    fim_value = _fim_gateway_value(net, "gateway")
+    return fim_value if fim_value and _is_ip_text(fim_value, network=False) else value
 
 
 def _network_interfaces_for_runtime(net: Any) -> list[Any]:

@@ -27,6 +27,8 @@ data:
   FABRIC_CM_TOKEN_LIFETIME: {{ .Values.auth.fabricCM.tokenLifetime | quote }}
   FABRIC_CM_SCOPE: {{ .Values.auth.fabricCM.scope | quote }}
   FABRIC_CORE_API_HOST: {{ .Values.auth.fabricCoreAPI.host | quote }}
+  FABRIC_ORCHESTRATOR_HOST: {{ .Values.auth.fabricOrchestrator.host | default "orchestrator.fabric-testbed.net" | quote }}
+  FABRIC_BASTION_HOST: {{ .Values.auth.fabricBastion.host | default "bastion.fabric-testbed.net" | quote }}
   FABRIC_CORE_API_REQUIRED_ROLE: {{ .Values.auth.fabricCoreAPI.requiredRole | quote }}
 
   # Single-user pod configuration

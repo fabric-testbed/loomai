@@ -6,6 +6,7 @@ import fcntl
 import json
 import logging
 import os
+import sys
 import pty
 import shutil
 import signal
@@ -49,9 +50,10 @@ logger = logging.getLogger(__name__)
 
 
 def _owner_only(path: str) -> None:
-    """Generated harness configs embed API keys; keep them 0600."""
+    """Generated harness configs embed API keys: 0600, or 0660 for the two users with the agent boundary on."""
+    from app.agent_boundary import secret_config_mode
     try:
-        os.chmod(path, 0o600)
+        os.chmod(path, secret_config_mode())
     except OSError:
         logger.debug("Could not chmod %s", path, exc_info=True)
 
@@ -417,6 +419,8 @@ def _build_opencode_config(
 
     from app.model_capability_defaults import harness_model_config
 
+    from app.harness_config import _opencode_model
+
     try:
         from app.harness_config import _opencode_providers
 
@@ -424,14 +428,15 @@ def _build_opencode_config(
     except Exception:
         providers = {}
 
-    # Build models dict — each available model gets an ideal harness entry.
+    # Build models dict — each available model gets an ideal harness entry, in
+    # OpenCode's schema (a numeric temperature makes it reject the whole file).
     models_dict = {}
     for m in (_model_ids(models) if models else [default]):
-        models_dict[m] = harness_model_config(m, "fabric")
+        models_dict[m] = _opencode_model(harness_model_config(m, "fabric"))
     if default not in models_dict:
-        models_dict[default] = harness_model_config(default, "fabric")
+        models_dict[default] = _opencode_model(harness_model_config(default, "fabric"))
     if small not in models_dict:
-        models_dict[small] = harness_model_config(small, "fabric")
+        models_dict[small] = _opencode_model(harness_model_config(small, "fabric"))
 
     providers["fabric"] = {
             "npm": "@ai-sdk/openai-compatible",
@@ -448,7 +453,7 @@ def _build_opencode_config(
     if nrp_key:
         nrp_models = _fetch_nrp_models(nrp_key)
         if nrp_models:
-            nrp_models_dict = {m: harness_model_config(m, "nrp") for m in _model_ids(nrp_models)}
+            nrp_models_dict = {m: _opencode_model(harness_model_config(m, "nrp")) for m in _model_ids(nrp_models)}
             providers["nrp"] = {
                 "npm": "@ai-sdk/openai-compatible",
                 "name": "NRP",
@@ -792,6 +797,7 @@ def _setup_opencode_workspace(cwd: str) -> dict:
             mcp_cfg[server.name] = {
                 "type": "local",
                 "command": list(server.command),
+                "environment": dict(server.env),
                 "enabled": True,
                 "timeout": 30000,
             }
@@ -1642,8 +1648,9 @@ async def start_opencode_web(model: str = ""):
         cmd[0] = installed_path
     tool_env.update({k: v for k, v in get_tool_env().items() if k == "PATH"})
     try:
+        run_cmd, run_env = _agent_popen_args(cmd, tool_env)
         _opencode_web_proc = subprocess.Popen(
-            cmd, cwd=cwd, env=tool_env,
+            run_cmd, cwd=cwd, env=run_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=os.setsid,
         )
@@ -1738,8 +1745,9 @@ async def start_aider_web(model: str = ""):
     tool_env["STREAMLIT_BROWSER_GATHER_USAGE_STATS"] = "false"
 
     try:
+        run_cmd, run_env = _agent_popen_args(cmd, tool_env)
         _aider_web_proc = subprocess.Popen(
-            cmd, cwd=cwd, env=tool_env,
+            run_cmd, cwd=cwd, env=run_env,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=os.setsid,
         )
@@ -2557,6 +2565,57 @@ def _ensure_model_proxy(api_key: str, default_model: str, allowed_models: list[s
     return False
 
 
+def agents_run_separately() -> bool:
+    """True when coding agents run as the agent user (WARP spec 05 A2.6, :mod:`app.agent_boundary`).
+
+    Refuses (503) when the boundary was asked for but cannot be set up,
+    rather than starting the agent as the backend's user.
+    """
+    from app.agent_boundary import BoundaryUnavailable, enabled
+    try:
+        return enabled()
+    except BoundaryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+def _agent_popen_args(cmd: list[str], tool_env: dict[str, str]) -> tuple[list[str], dict[str, str]]:
+    """For a server an agent drives (OpenCode web, Aider GUI): run it as the agent user.
+
+    *tool_env* is the backend's environment plus the tool's variables; only
+    the tool's own (what differs from the backend's) go to the agent.
+    """
+    if not agents_run_separately():
+        return cmd, tool_env
+    delta = {k: v for k, v in tool_env.items() if os.environ.get(k) != v}
+    return _term_sessions.agent_command(cmd, delta)
+
+
+def _sync_agent_home(workspace: str, harnesses: list[str] | None = None) -> None:
+    """Write the harnesses' home configs as the agent user, into the agent's home.
+
+    Run as that user, not written by the backend: the agent's home is the
+    agent's, and the backend writing there could follow a link the agent
+    planted. The workspace files it rewrites on the way are shared with the
+    backend through the ``loomai`` group.
+    """
+    from app.agent_boundary import agent_command, agent_home
+
+    home = agent_home()
+    if not home:
+        return
+    cmd = [sys.executable, "-m", "app.harness_config", "--workspace", workspace, "--home", home, "--quiet"]
+    for name in harnesses or []:
+        cmd += ["--harness", name]
+    argv, env = agent_command(cmd, {})
+    try:
+        subprocess.run(
+            argv, env=env, cwd="/app" if os.path.isdir("/app/app") else None,
+            check=True, timeout=120, capture_output=True,
+        )
+    except Exception as e:  # noqa: BLE001 - the tool still starts with whatever config it has
+        logger.warning("Could not sync harness defaults into the agent home: %s", e)
+
+
 async def build_ai_tool_launch(tool: str, model: str = "", cwd: str = "", progress_cb=None):
     """Prepare an AI tool for launch; returns ``(argv, env_delta, cwd)``.
 
@@ -2603,6 +2662,8 @@ async def build_ai_tool_launch(tool: str, model: str = "", cwd: str = "", progre
         try:
             from app.harness_config import sync_harness_defaults
             sync_harness_defaults(workspace=default_cwd, home=os.path.expanduser("~"), harnesses=[tool])
+            if agents_run_separately():
+                _sync_agent_home(default_cwd, [tool])
         except Exception as e:
             logger.warning("Could not sync %s harness defaults: %s", tool, e)
 
@@ -2686,6 +2747,7 @@ async def create_ai_terminal(body: CreateAiTerminalBody):
         raise HTTPException(status_code=500, detail=str(e))
     session = _term_sessions.create(
         type=f"ai-{body.tool}", command=argv, env=env, cwd=cwd, label=body.tool,
+        as_agent=agents_run_separately(),
     )
     m = _term_sessions.meta(session)
     m["ticket"] = _term_auth.mint_ticket(session.id)
@@ -2740,6 +2802,10 @@ async def ai_terminal_ws(websocket: WebSocket, tool: str, model: str = "", cwd: 
             return
 
         master_fd, slave_fd = pty.openpty()
+        if agents_run_separately():
+            run_cmd, run_env = _term_sessions.agent_command(run_cmd, env_delta)
+        else:
+            run_env = {**os.environ, **env_delta}
         proc = subprocess.Popen(
             run_cmd,
             stdin=slave_fd,
@@ -2747,7 +2813,7 @@ async def ai_terminal_ws(websocket: WebSocket, tool: str, model: str = "", cwd: 
             stderr=slave_fd,
             cwd=launch_cwd,
             preexec_fn=os.setsid,
-            env={**os.environ, **env_delta},
+            env=run_env,
         )
         os.close(slave_fd)
 
@@ -2807,37 +2873,91 @@ async def ai_terminal_ws(websocket: WebSocket, tool: str, model: str = "", cwd: 
                 pass
 
 
+_GIT_HARDENING = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgSign=false"]
+
+
+def _git_cmd(*args: str) -> list[str]:
+    """git as the backend runs it: with the agent boundary on, no hooks, fsmonitor or signing program."""
+    from app.agent_boundary import boundary_on
+    return ["git", *(_GIT_HARDENING if boundary_on() else []), *args]
+
+
+def _git_repo_trusted(git_dir: str) -> bool:
+    """With the boundary on: the repository is the backend's alone (owner, and no group or other write).
+
+    A repository the agent can write can run its code as fabric through
+    config (filters, programs) that no -c flag fully covers, so git is not
+    run there (WARP spec 05 A2.6).
+    """
+    from app.agent_boundary import boundary_on
+    if not boundary_on():
+        return True
+    for p in (git_dir, os.path.join(git_dir, "config"), os.path.join(git_dir, "hooks")):
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if os.path.islink(p) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            return False
+    return True
+
+
+def _close_git_dir(git_dir: str) -> None:
+    """Take group and other write off a repository the backend just created (the ACL mask follows)."""
+    from app.agent_boundary import boundary_on
+    if not boundary_on():
+        return
+    for root, dirs, files in os.walk(git_dir):
+        for name in dirs + files:
+            p = os.path.join(root, name)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, os.lstat(p).st_mode & 0o7755)
+                except OSError:
+                    pass
+    try:
+        os.chmod(git_dir, os.lstat(git_dir).st_mode & 0o7755)
+    except OSError:
+        pass
+
+
 def _ensure_git_ready(cwd: str) -> None:
     """Make sure cwd has a usable git repo with user config and an initial commit."""
     # Initialize git repo if missing
     git_dir = os.path.join(cwd, ".git")
     if not os.path.isdir(git_dir):
-        subprocess.run(["git", "init"], cwd=cwd, capture_output=True)
+        subprocess.run(_git_cmd("init"), cwd=cwd, capture_output=True)
+        _close_git_dir(git_dir)
+    if not _git_repo_trusted(git_dir):
+        logger.warning("Not preparing git in %s: the repository is writable by others", cwd)
+        return
 
     try:
         subprocess.run(
-            ["git", "config", "user.name"],
+            _git_cmd("config", "user.name"),
             cwd=cwd, capture_output=True, check=True,
         )
     except (subprocess.CalledProcessError, FileNotFoundError):
         subprocess.run(
-            ["git", "config", "--global", "user.name", "FABRIC User"],
+            _git_cmd("config", "--global", "user.name", "FABRIC User"),
             cwd=cwd, capture_output=True,
         )
         subprocess.run(
-            ["git", "config", "--global", "user.email", "user@fabric-testbed.net"],
+            _git_cmd("config", "--global", "user.email", "user@fabric-testbed.net"),
             cwd=cwd, capture_output=True,
         )
 
     # Ensure there is at least one commit (aider requires it)
     result = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
+        _git_cmd("rev-parse", "HEAD"),
         cwd=cwd, capture_output=True,
     )
     if result.returncode != 0:
-        subprocess.run(["git", "add", "-A"], cwd=cwd, capture_output=True)
+        subprocess.run(_git_cmd("add", "-A"), cwd=cwd, capture_output=True)
         subprocess.run(
-            ["git", "commit", "--allow-empty", "-m", "Initial commit"],
+            _git_cmd("commit", "--allow-empty", "-m", "Initial commit"),
             cwd=cwd, capture_output=True,
         )
 
@@ -3029,6 +3149,8 @@ def seed_ai_tool_defaults() -> None:
     try:
         from app.harness_config import sync_harness_defaults
         sync_harness_defaults(workspace=cwd, home=home)
+        if agents_run_separately():
+            _sync_agent_home(cwd)
     except Exception as e:
         logger.warning("Could not sync LoomAI harness defaults: %s", e)
 
@@ -3167,6 +3289,8 @@ def sync_ai_tool_harness_defaults(harness: str | None = None) -> dict:
     workspace, home = _harness_workspace_home()
     selected = [harness] if harness else None
     result = sync_harness_defaults(workspace=workspace, home=home, harnesses=selected)
+    if agents_run_separately():
+        _sync_agent_home(workspace, selected)
     mcp_servers: list[str] = []
     opencode_path = os.path.join(workspace, "opencode.json")
     try:
@@ -3202,7 +3326,10 @@ def reset_ai_tool_harness_defaults(harness: str) -> dict:
     from app.harness_config import reset_harness_defaults
 
     workspace, home = _harness_workspace_home()
-    return reset_harness_defaults(harness, workspace=workspace, home=home)
+    result = reset_harness_defaults(harness, workspace=workspace, home=home)
+    if agents_run_separately():
+        _sync_agent_home(workspace, [harness])
+    return result
 
 
 def _harness_status_response(harness: str | None = None) -> dict:

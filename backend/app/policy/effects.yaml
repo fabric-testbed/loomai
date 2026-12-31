@@ -1,0 +1,251 @@
+# LoomAI policy bundle: the effect declaration of every tool an agent can call.
+#
+# This is WARP phase 1, item 1 ("effects declared"). A tool is gated by what it
+# does, not by its name, so every tool states its effects here. A tool with no
+# entry does not mount: the chat assistant never sees it and cannot call it.
+#
+# Effect classes
+#   R   read                 no change to the testbed or to user storage
+#   W1  reversible write     changes something this run made, or a local object
+#                            the user can restore in one step
+#   W2  irreversible write   cannot be undone: deletes, publishes, overwrites
+#   S   spend                reserves or extends testbed resources
+#   X   command              runs code: on a node, or in the LoomAI container
+#   E   send outside         data leaves LoomAI for another service
+#
+# Fields
+#   effects            required, one or more classes. A tool with several is
+#                      gated class by class.
+#   x_target           required with X: `container`, `node`, or `by_argument`
+#                      (the node is named in the call, and whether it belongs
+#                      to this run is decided per call).
+#   resource_id_args   required with W2: the arguments that name the exact
+#                      object an approval must show.
+#   spend_args         optional with S: the arguments that set how much.
+#   path_arg           optional: the argument holding a container path, for
+#                      rules that depend on where the path points.
+#   effects_from       optional: the validator that narrows the effect set for
+#                      one call (a weave's set depends on its script).
+#
+# `chat` is the assistant's tool list (app/routes/ai_chat.py). `harness` is the
+# MCP server the coding agents use (app/harness_mcp_server.py). `rest` is the
+# backend's REST routes, as an agent-marked request reaches them (coding agents
+# through the MCP server, the `loomai` CLI or curl; app/rest_gate.py), keyed
+# "METHOD /full/path/{template}". For `rest` only: an undeclared GET counts as
+# R, and an undeclared route with any other method is refused to agents while
+# the gate enforces. Argument names are the route's path parameters, query
+# parameters and the keys of a JSON body.
+#
+# Changing this file changes what an agent may do without asking. It needs two
+# human reviewers, and must never be edited by an agent. tests/unit/test_policy.py
+# fails when a tool and its declaration disagree.
+
+version: 1
+
+chat:
+  list_slices: {effects: [R]}
+  get_slice: {effects: [R]}
+  query_sites: {effects: [R]}
+  get_site_hosts: {effects: [R]}
+  create_slice: {effects: [W1]}
+  add_node: {effects: [W1]}
+  add_component: {effects: [W1]}
+  add_fabnet: {effects: [W1]}
+  add_network: {effects: [W1]}
+  submit_slice: {effects: [S], spend_args: [lease_hours, end_date]}
+  get_job_status: {effects: [R]}
+  configure_networking: {effects: [X, W1], x_target: by_argument}
+  delete_slice: {effects: [W2], resource_id_args: [slice_name]}
+  renew_slice: {effects: [S], spend_args: [lease_hours, hours, days, end_date]}
+  list_templates: {effects: [R]}
+  load_template: {effects: [W1]}
+  clone_slice: {effects: [W1]}
+  save_as_template: {effects: [W1]}
+  remove_node: {effects: [W1]}
+  remove_network: {effects: [W1]}
+  write_file: {effects: [W1, W2], path_arg: path, resource_id_args: [path]}
+  read_file: {effects: [R]}
+  list_directory: {effects: [R]}
+  create_directory: {effects: [W1], path_arg: path}
+  delete_path: {effects: [W2], path_arg: path, resource_id_args: [path]}
+  run_python_script: {effects: [X], x_target: container}
+  run_jupyter_notebook: {effects: [X], x_target: container}
+  list_artifacts: {effects: [R]}
+  validate_artifact: {effects: [R]}
+  publish_artifact: {effects: [E, W2], resource_id_args: [dir_name]}
+  refresh_slice: {effects: [R]}
+  validate_slice: {effects: [R]}
+  update_node: {effects: [W1]}
+  ssh_execute: {effects: [X], x_target: by_argument}
+  reboot_and_wait: {effects: [X], x_target: by_argument}
+  write_vm_file: {effects: [X], x_target: by_argument}
+  read_vm_file: {effects: [R]}
+  download_file_bulk: {effects: [R]}
+  create_tunnel: {effects: [E]}
+  list_recipes: {effects: [R]}
+  execute_recipe: {effects: [X], x_target: by_argument}
+  manage_jupyter: {effects: [W1]}
+  web_search: {effects: [E, R]}
+  fetch_webpage: {effects: [E, R]}
+  start_background_run: {effects: [X, S, E], x_target: container, effects_from: validate_artifact}
+  list_background_runs: {effects: [R]}
+  get_background_run_output: {effects: [R]}
+  stop_background_run: {effects: [W1]}
+  create_weave: {effects: [W1]}
+  list_chameleon_leases: {effects: [R]}
+  list_chameleon_instances: {effects: [R]}
+  list_chameleon_sites: {effects: [R]}
+  chameleon_site_images: {effects: [R]}
+  create_chameleon_lease: {effects: [S], spend_args: [node_count, duration_hours]}
+  delete_chameleon_lease: {effects: [W2], resource_id_args: [site, lease_id]}
+  create_chameleon_instance: {effects: [S]}
+  delete_chameleon_instance: {effects: [W2], resource_id_args: [site, instance_id]}
+  list_chameleon_slices: {effects: [R]}
+  deploy_chameleon_slice: {effects: [S, W1], spend_args: [hours]}
+  list_composite_slices: {effects: [R]}
+  get_composite_slice: {effects: [R]}
+  create_composite_slice: {effects: [W1]}
+  sphere_status: {effects: [R]}
+  list_sphere_experiments: {effects: [R]}
+  create_sphere_experiment: {effects: [W1]}
+  push_sphere_model: {effects: [W1]}
+  list_sphere_realizations: {effects: [R]}
+  sphere_realize: {effects: [S], spend_args: [duration]}
+  sphere_materialize: {effects: [S]}
+  get_sphere_materialization: {effects: [R]}
+  sphere_dematerialize: {effects: [W2], resource_id_args: [experiment, realization]}
+  sphere_relinquish: {effects: [W2], resource_id_args: [experiment, realization]}
+  list_sphere_xdcs: {effects: [R]}
+  create_sphere_xdc: {effects: [W1]}
+  attach_sphere_xdc: {effects: [W1]}
+  detach_sphere_xdc: {effects: [W1]}
+  delete_sphere_xdc: {effects: [W2], resource_id_args: [xdc]}
+  package_sphere_experiment: {effects: [W1]}
+  search_examples: {effects: [R]}
+  list_metric_topics: {effects: [R]}
+  list_metric_param_options: {effects: [R]}
+  query_infrastructure_metrics: {effects: [R]}
+
+harness:
+  list_slices: {effects: [R]}
+  get_slice: {effects: [R]}
+  validate_slice: {effects: [R]}
+  create_slice: {effects: [W1]}
+  delete_slice: {effects: [W2], resource_id_args: [slice_name]}
+  submit_slice: {effects: [S], spend_args: [lease_hours]}
+  renew_slice: {effects: [S], spend_args: [lease_hours]}
+  configure_networking: {effects: [X, W1], x_target: by_argument}
+  run_weave: {effects: [X, S, E], x_target: container, effects_from: validate_artifact, spend_args: [lease_hours]}
+  get_weave_status: {effects: [R]}
+  execute_recipe: {effects: [X], x_target: by_argument}
+  create_tunnel: {effects: [E]}
+  list_tunnels: {effects: [R]}
+  vm_exec: {effects: [X], x_target: by_argument}
+  list_artifacts: {effects: [R]}
+  validate_artifact: {effects: [R]}
+  list_sites: {effects: [R]}
+  list_hosts: {effects: [R]}
+  list_images: {effects: [R]}
+  get_job_status: {effects: [R]}
+  "list-endpoints": {effects: [R]}
+  "describe-endpoint": {effects: [R]}
+
+rest:
+  # Slices: drafts are local (W1); submit and renew reserve resources (S)
+  "POST /api/slices": {effects: [W1]}
+  "POST /api/slices/archive-terminal": {effects: [W1]}
+  "POST /api/slices/import": {effects: [W1]}
+  "POST /api/slices/open-from-storage": {effects: [W1]}
+  "POST /api/slices/reconcile-projects": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}": {effects: [W2], resource_id_args: [slice_name]}
+  "POST /api/slices/{slice_name}/archive": {effects: [W1]}
+  "POST /api/slices/{slice_name}/auto-configure-networks": {effects: [W1]}
+  "POST /api/slices/{slice_name}/check-availability": {effects: [R]}
+  "POST /api/slices/{slice_name}/clone": {effects: [W1]}
+  "POST /api/slices/{slice_name}/configure-networking": {effects: [X, W1], x_target: by_argument}
+  "POST /api/slices/{slice_name}/facility-ports": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/facility-ports/{fp_name}": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/facility-ports/{fp_name}": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/layout": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/layout": {effects: [W1]}
+  "POST /api/slices/{slice_name}/networks": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/networks/{net_name}": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/networks/{net_name}": {effects: [W1]}
+  "POST /api/slices/{slice_name}/networks/{net_name}/apply-ip-hints": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/networks/{net_name}/ip-hints": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/networks/{net_name}/l3-config": {effects: [W1]}
+  "POST /api/slices/{slice_name}/networks/{net_name}/public-ips": {effects: [S]}
+  "POST /api/slices/{slice_name}/networks/{net_name}/public-ips/configure": {effects: [X], x_target: by_argument}
+  "POST /api/slices/{slice_name}/nodes": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/nodes/{node_name}": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/nodes/{node_name}": {effects: [W1]}
+  "POST /api/slices/{slice_name}/nodes/{node_name}/components": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/nodes/{node_name}/components/{comp_name}": {effects: [W1]}
+  "POST /api/slices/{slice_name}/nodes/{node_name}/fabnet": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/nodes/{node_name}/post-boot": {effects: [W1]}
+  "POST /api/slices/{slice_name}/port-mirrors": {effects: [W1]}
+  "PUT /api/slices/{slice_name}/port-mirrors/{pm_name}": {effects: [W1]}
+  "DELETE /api/slices/{slice_name}/port-mirrors/{pm_name}": {effects: [W1]}
+  "POST /api/slices/{slice_name}/post-boot-config": {effects: [X], x_target: by_argument}
+  "POST /api/slices/{slice_name}/refresh": {effects: [R]}
+  "POST /api/slices/{slice_name}/renew": {effects: [S]}
+  "POST /api/slices/{slice_name}/resolve-sites": {effects: [W1]}
+  "POST /api/slices/{slice_name}/save-to-storage": {effects: [W1]}
+  "POST /api/slices/{slice_name}/ssh-keys": {effects: [X], x_target: by_argument}
+  "POST /api/slices/{slice_name}/submit": {effects: [S]}
+  "POST /api/slices/{slice_name}/submit-composite": {effects: [S]}
+  # Files in user storage and on VMs
+  "DELETE /api/files": {effects: [W2], resource_id_args: [path]}
+  "PUT /api/files/content": {effects: [W2], resource_id_args: [path]}
+  "POST /api/files/mkdir": {effects: [W1]}
+  "POST /api/files/upload": {effects: [W1]}
+  "PUT /api/files/boot-config/{slice_name}/{node_name}": {effects: [W1]}
+  "POST /api/files/boot-config/{slice_name}/execute-all": {effects: [X], x_target: by_argument}
+  "POST /api/files/boot-config/{slice_name}/execute-all-stream": {effects: [X], x_target: by_argument}
+  "POST /api/files/boot-config/{slice_name}/{node_name}/execute": {effects: [X], x_target: by_argument}
+  "POST /api/files/provisions": {effects: [W1]}
+  "POST /api/files/provisions/{slice_name}/execute": {effects: [X], x_target: by_argument}
+  "DELETE /api/files/provisions/{slice_name}/{rule_id}": {effects: [W1]}
+  "POST /api/files/vm/{slice_name}/{node_name}/download": {effects: [R]}
+  "POST /api/files/vm/{slice_name}/{node_name}/read-content": {effects: [R]}
+  "POST /api/files/vm/{slice_name}/{node_name}/execute": {effects: [X], x_target: by_argument}
+  "POST /api/files/vm/{slice_name}/{node_name}/mkdir": {effects: [X], x_target: by_argument}
+  "POST /api/files/vm/{slice_name}/{node_name}/upload": {effects: [X], x_target: by_argument}
+  "POST /api/files/vm/{slice_name}/{node_name}/upload-direct": {effects: [X], x_target: by_argument}
+  "POST /api/files/vm/{slice_name}/{node_name}/write-content": {effects: [X], x_target: by_argument}
+  "POST /api/files/vm/{slice_name}/{node_name}/delete": {effects: [X, W2], x_target: by_argument, resource_id_args: [slice_name, node_name, path]}
+  "POST /api/files/vm/{slice_name}/{node_name}/reboot": {effects: [X], x_target: by_argument}
+  # Recipes, weaves and their runs
+  "PATCH /api/recipes/{name}": {effects: [W1]}
+  "POST /api/recipes/{name}/execute/{slice_name}/{node_name}": {effects: [X], x_target: by_argument}
+  "POST /api/templates": {effects: [W1]}
+  "POST /api/templates/create-blank": {effects: [W1]}
+  "POST /api/templates/create-weave": {effects: [W1]}
+  "POST /api/templates/resync": {effects: [W1]}
+  "PUT /api/templates/{name}": {effects: [W1]}
+  "DELETE /api/templates/{name}": {effects: [W2], resource_id_args: [name]}
+  "POST /api/templates/{name}/load": {effects: [W1]}
+  "POST /api/templates/{name}/run-script/{script}": {effects: [X, S, E], x_target: container}
+  "POST /api/templates/{name}/start-run/{script}": {effects: [X, S, E], x_target: container}
+  "PUT /api/templates/{name}/tools/{filename}": {effects: [W1]}
+  "DELETE /api/templates/{name}/tools/{filename}": {effects: [W2], resource_id_args: [name, filename]}
+  "POST /api/templates/runs/{run_id}/stop": {effects: [W1]}
+  "DELETE /api/templates/runs/{run_id}": {effects: [W1]}
+  # Tunnels open a port on the user's side to a VM
+  "POST /api/tunnels": {effects: [E]}
+  "DELETE /api/tunnels/{tunnel_id}": {effects: [W1]}
+  # Artifacts: publishing sends to the Artifact Manager (E)
+  "POST /api/artifacts/validate": {effects: [R]}
+  "POST /api/artifacts/remote/refresh": {effects: [R]}
+  "POST /api/artifacts/download": {effects: [W1]}
+  "PUT /api/artifacts/local/{dir_name}/metadata": {effects: [W1]}
+  "POST /api/artifacts/local/{dir_name}/revert": {effects: [W1]}
+  "POST /api/artifacts/publish": {effects: [E]}
+  "PUT /api/artifacts/remote/{uuid}": {effects: [E, W2], resource_id_args: [uuid]}
+  "DELETE /api/artifacts/remote/{uuid}": {effects: [W2], resource_id_args: [uuid]}
+  "POST /api/artifacts/remote/{uuid}/version": {effects: [E]}
+  "DELETE /api/artifacts/remote/{uuid}/version/{version_uuid}": {effects: [W2], resource_id_args: [uuid, version_uuid]}
+  # The FABRIC metrics and reports MCP servers, reached through the backend so it adds the
+  # token (app/routes/mcp_relay.py). Both servers only read; DELETE ends an MCP session.
+  "POST /api/mcp-relay/{name}": {effects: [R]}
+  "DELETE /api/mcp-relay/{name}": {effects: [R]}

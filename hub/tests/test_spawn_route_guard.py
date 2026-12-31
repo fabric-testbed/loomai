@@ -51,7 +51,7 @@ class TestSpawnPage:
         with patch.object(S, "ensure_route", AsyncMock(return_value=True)) as ensure:
             async with db_maker() as db:
                 await S.spawn_page(FakeRequest(), {"username": USER}, db)
-        ensure.assert_awaited_once_with(USER)
+        ensure.assert_awaited_once_with(USER, check_pod=True)
 
     async def test_stopped_server_renders_the_spawn_page(self, db_maker, add_user):
         await add_user(USER, "stopped")

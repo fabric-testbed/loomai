@@ -235,7 +235,18 @@ def auth_check():
     handles the rejection: this path is not in ``_PUBLIC_PATHS``, so an
     unauthenticated caller is turned away with 401 before reaching here, while
     an authenticated caller (or any request when auth is disabled) gets 200.
+
+    A coding agent's request is refused in every auth mode, ``LOOMAI_NO_AUTH``
+    included (WARP spec 05 A2.6): nginx adds the JupyterLab token to what it
+    proxies, so passing this check would hand an agent a kernel as the
+    backend's user. nginx sends ``X-LoomAI-Peer`` on the subrequest, so an
+    agent behind nginx is recognised (:mod:`app.peer_identity`).
     """
+    from app.request_actor import is_agent_request
+
+    if is_agent_request():
+        logger.warning("Refused an agent's request through an embedded-tool proxy")
+        return JSONResponse(status_code=403, content={"detail": "agents cannot use the embedded-tool proxies"})
     return {"ok": True}
 
 

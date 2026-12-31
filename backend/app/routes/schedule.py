@@ -14,6 +14,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
+from app.find_slot import slot_windows
 from app.fablib_manager import get_fablib, is_configured
 from app.fablib_executor import run_in_fablib_pool
 from app.routes.resources import get_cached_sites
@@ -150,7 +151,7 @@ async def _find_slot_for_site(site_name: str, cores: int, ram: int,
 
     try:
         result = await run_in_fablib_pool(_call)
-        slots = result.get("slots", [])
+        slots = slot_windows(result)
         if slots:
             slot = slots[0]
             earliest = slot.get("start", "")

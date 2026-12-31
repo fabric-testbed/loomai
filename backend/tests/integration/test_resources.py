@@ -150,6 +150,156 @@ class TestListLinks:
         assert len(data) == 2
         assert data[0]["site_a"] == "RENC"
 
+    @staticmethod
+    def _fablib(records, links):
+        from fabrictestbed_extensions.fablib.link_capacity import LinkGraph
+
+        fake_resources = MagicMock()
+        fake_resources._links_data = records
+        fake_resources.get_link_graph.return_value = LinkGraph(links)
+        fake_fablib = MagicMock()
+        fake_fablib.get_resources.return_value = fake_resources
+        return fake_fablib
+
+    def test_parallel_links_are_merged_with_per_link_details(self, client):
+        from fabrictestbed_extensions.fablib.link_capacity import Link
+
+        records = [
+            {
+                "name": "link-a",
+                "sites": ["GATECH", "WASH"],
+                "available_bandwidth": 999,  # summary value: must be ignored
+                "layer": "L2",
+                "endpoints": [
+                    {"site": "GATECH", "port": "TenGigE0/0/0/20/0.3401"},
+                    {"site": "WASH", "port": "HundredGigE0/0/0/15.3401"},
+                ],
+            },
+            {
+                "name": "link-b",
+                "sites": ["WASH", "GATECH"],
+                "available_bandwidth": 999,
+                "layer": "L2",
+                "endpoints": [
+                    {"site": "WASH", "port": "HundredGigE0/0/0/16.3401"},
+                    {"site": "GATECH", "port": "HundredGigE0/0/0/21/0.3401"},
+                ],
+            },
+        ]
+        links = [
+            Link("link-a", "GATECH", "WASH", "L2", capacity=10, allocated=2, port_limit=10),
+            Link("link-b", "WASH", "GATECH", "L2", capacity=100, allocated=30, port_limit=100),
+        ]
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib(records, links)):
+            resp = client.get("/api/links?max_age=0")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+
+        merged = data[0]
+        assert merged["site_a"] == "GATECH"
+        assert merged["site_b"] == "WASH"
+        assert merged["bandwidth"] == 110
+        assert merged["available_bandwidth"] == 78
+        assert merged["allocated_bandwidth"] == 32
+        assert merged["min_available_bandwidth"] == 8
+        assert merged["max_reservable_bandwidth"] == 70
+        assert merged["unknown_alternative"] is False
+        assert merged["layer"] == "L2"
+        assert len(merged["links"]) == 2
+        assert {l["name"] for l in merged["links"]} == {"link-a", "link-b"}
+
+    def test_unknown_bandwidth_fields_return_null_not_zero(self, client):
+        from fabrictestbed_extensions.fablib.link_capacity import Link
+
+        records = [
+            {"name": "link-unknown", "sites": ["GATECH", "WASH"], "layer": "L2", "endpoints": []},
+            {"name": "link-not-in-topology", "sites": ["WASH", "GATECH"], "layer": "L2",
+             "endpoints": []},
+        ]
+        links = [Link("link-unknown", "GATECH", "WASH", "L2", capacity=None)]
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib(records, links)):
+            resp = client.get("/api/links?max_age=0")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data) == 1
+
+        merged = data[0]
+        assert merged["bandwidth"] is None
+        assert merged["available_bandwidth"] is None
+        assert merged["allocated_bandwidth"] is None
+        assert merged["min_available_bandwidth"] is None
+        assert merged["max_reservable_bandwidth"] is None
+
+        details = {l["name"]: l for l in merged["links"]}
+        for name in ("link-unknown", "link-not-in-topology"):
+            assert details[name]["bandwidth"] is None
+            assert details[name]["allocated_bandwidth"] is None
+            assert details[name]["reservable_bandwidth"] is None
+
+
+class TestLinkPaths:
+    @staticmethod
+    def _fablib():
+        from fabrictestbed_extensions.fablib.link_capacity import Link, LinkGraph
+
+        links = [
+            Link(name="a-b", site_a="RENC", site_b="UCSD", layer="L2", capacity=100, allocated=95),
+            Link(name="a-c", site_a="RENC", site_b="LOSA", layer="L2", capacity=100, allocated=20),
+            Link(name="c-b", site_a="LOSA", site_b="UCSD", layer="L2", capacity=100, allocated=40),
+        ]
+        fake_resources = MagicMock()
+        fake_resources.get_link_graph.return_value = LinkGraph(links)
+        fake_fablib = MagicMock()
+        fake_fablib.get_resources.return_value = fake_resources
+        return fake_fablib
+
+    def test_returns_paths_and_the_selected_route(self, client):
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib()):
+            resp = client.get("/api/links/paths?source=renc&dest=UCSD&bandwidth=10&hops=LOSA")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert (data["source"], data["dest"], data["bandwidth"]) == ("RENC", "UCSD", 10)
+        assert [p["path"] for p in data["paths"]] == [["RENC", "LOSA", "UCSD"]]
+        assert data["selected"]["bottleneck"] == 60
+        assert data["widest"]["path"] == ["RENC", "LOSA", "UCSD"]
+
+    def test_no_hops_parameter_means_no_selected_route(self, client):
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib()):
+            data = client.get("/api/links/paths?source=RENC&dest=UCSD").json()
+        assert data["selected"] is None
+        assert len(data["paths"]) == 2
+
+    def test_empty_hops_parameter_selects_the_direct_path(self, client):
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib()):
+            data = client.get("/api/links/paths?source=RENC&dest=UCSD&hops=").json()
+        assert data["selected"]["path"] == ["RENC", "UCSD"]
+        assert data["selected"]["bottleneck"] == 5
+
+    def test_unknown_site_is_404(self, client):
+        with patch("app.routes.resources.get_fablib", return_value=self._fablib()):
+            resp = client.get("/api/links/paths?source=RENC&dest=NOPE")
+        assert resp.status_code == 404
+        assert "NOPE" in resp.json()["detail"]
+
+    def test_same_site_is_400(self, client):
+        resp = client.get("/api/links/paths?source=RENC&dest=renc")
+        assert resp.status_code == 400
+
+    def test_hop_that_is_an_endpoint_is_400(self, client):
+        resp = client.get("/api/links/paths?source=RENC&dest=UCSD&hops=LOSA,UCSD")
+        assert resp.status_code == 400
+
+    def test_fablib_without_a_link_graph_is_501(self, client):
+        fake_resources = MagicMock(spec=[])
+        fake_fablib = MagicMock()
+        fake_fablib.get_resources.return_value = fake_resources
+        with patch("app.routes.resources.get_fablib", return_value=fake_fablib):
+            resp = client.get("/api/links/paths?source=RENC&dest=UCSD")
+        assert resp.status_code == 501
+
 
 class TestListFacilityPorts:
     def test_returns_facility_port_list(self, client):

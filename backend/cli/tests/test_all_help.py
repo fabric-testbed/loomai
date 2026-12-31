@@ -24,6 +24,9 @@ HELP_CASES = [
     (["slices", "export", "--help"], ["NAME"]),
     (["slices", "import", "--help"], ["FILE"]),
     (["slices", "archive", "--help"], ["--all-terminal", "--force"]),
+    # Approvals
+    (["approvals", "--help"], ["list", "show", "approve", "deny"]),
+    (["approvals", "list", "--help"], ["--state", "--all"]),
     # Nodes
     (["nodes", "--help"], ["add", "update", "remove"]),
     (["nodes", "add", "--help"], ["--site", "--cores", "--ram"]),

@@ -1906,10 +1906,17 @@ class TestFederatedSubmitConnectionPreparation:
             register_slice(name, uuid="fabric-real-id", state="Configuring")
             return submitted_slice
 
+        async def _live_fetch_fails(*args, **kwargs):
+            raise RuntimeError("FABRIC unreachable")
+
         try:
             with patch("app.routes.slices.submit_slice", side_effect=_submit_slice):
                 result = asyncio.run(composite_mod.submit_composite_slice(fed_id, {}))
-            graph = asyncio.run(composite_mod.get_composite_graph(fed_id))
+            # The live fetch must fail so the graph uses the cached submit
+            # result. Never reach real FABlib here: an unconfigured FABlib
+            # (2.1.0) recurses building its manager instead of raising.
+            with patch("app.routes.slices.get_slice", side_effect=_live_fetch_fails):
+                graph = asyncio.run(composite_mod.get_composite_graph(fed_id))
 
             assert result["federated_slice"]["fabric_slices"] == ["fabric-real-id"]
             assert any(

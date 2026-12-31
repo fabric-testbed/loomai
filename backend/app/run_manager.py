@@ -238,6 +238,34 @@ def get_run(run_id: str) -> dict[str, Any] | None:
         return json.load(f)
 
 
+def _trusted_log_path(run_id: str, meta: dict | None) -> str:
+    """The run's log file, never a path outside the storage directory.
+
+    meta.json sits in the shared workspace, where a coding agent can write a
+    ``log_path`` naming the token or a key; the backend would read it as its
+    own user (WARP spec 05 A2.6). A weave's log lives in its folder under
+    storage, the default under ``.runs``; anything else falls back to the
+    default.
+    """
+    default = os.path.join(_run_dir(run_id), "output.log")
+    log_path = (meta or {}).get("log_path")
+    if not isinstance(log_path, str) or not log_path:
+        return default
+    try:
+        from app.user_context import get_user_storage
+        storage = os.path.realpath(get_user_storage())
+    except Exception:
+        return default
+    real = os.path.realpath(log_path)
+    if not real.startswith(storage + os.sep):
+        logger.warning("Run %s names log %s outside storage; using the default", run_id, log_path)
+        return default
+    from app.agent_boundary import agent_denied_path
+    if agent_denied_path(real, [storage]):
+        return default
+    return log_path
+
+
 def get_run_output(run_id: str, offset: int = 0) -> tuple[str, int]:
     """Read run output from the given byte offset.
 
@@ -247,7 +275,7 @@ def get_run_output(run_id: str, offset: int = 0) -> tuple[str, int]:
     """
     # Resolve log path from meta if available
     meta = get_run(run_id)
-    log_path = (meta or {}).get("log_path") or os.path.join(_run_dir(run_id), "output.log")
+    log_path = _trusted_log_path(run_id, meta)
     if not os.path.isfile(log_path):
         return "", 0
     size = os.path.getsize(log_path)
@@ -262,7 +290,7 @@ def get_run_output(run_id: str, offset: int = 0) -> tuple[str, int]:
 def get_run_log_tail(run_id: str, max_bytes: int = 65536) -> str:
     """The last ``max_bytes`` of a run's log (for failure explanations)."""
     meta = get_run(run_id)
-    log_path = (meta or {}).get("log_path") or os.path.join(_run_dir(run_id), "output.log")
+    log_path = _trusted_log_path(run_id, meta)
     if not os.path.isfile(log_path):
         return ""
     size = os.path.getsize(log_path)

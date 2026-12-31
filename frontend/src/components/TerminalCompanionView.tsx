@@ -134,11 +134,13 @@ function ChevronUpIcon() {
 interface Props {
   toolId: string;
   visible?: boolean;
+  /** Opened in a narrow panel beside other views: start with the sidebar hidden */
+  compact?: boolean;
 }
 
-export default function TerminalCompanionView({ toolId, visible = true }: Props) {
+export default function TerminalCompanionView({ toolId, visible = true, compact = false }: Props) {
   const info = TOOL_INFO[toolId] ?? { name: toolId, icon: '?', iconClass: '', desc: '', tips: '' };
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(!compact);
   const [connected, setConnected] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);

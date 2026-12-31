@@ -1,0 +1,55 @@
+# LoomAI policy bundle: what the gate decides for each effect class at each level.
+#
+# This is WARP phase 1, item 2 ("one gate"). The user picks a mode, the mode
+# maps to a level, and the level's row says, class by class, whether a call
+# runs unasked (`auto`) or needs the user's approval of that call (`ask`).
+# A call with several effects takes the strictest answer among them.
+#
+# A row can only say `auto` or `ask`. Refusals are not written here: the gate
+# denies a tool with no effect declaration, and denies everything when this
+# bundle does not load.
+#
+# Phase 1 has no Experiment Plan, so the design's "covered by the plan" cells
+# have nothing to stand on yet. Until plans exist (phase 2):
+#   W1  reversible draft edits run unasked from L1 up
+#   S   spend asks on every call
+#   X   every command asks, on a node or in the container, because "verbatim
+#       from the approved plan" cannot be true without a plan
+#
+# L0 (Guide me): nothing runs unasked, reads included.
+# L1: a ceiling a model or environment can impose; no mode selects it. Its row
+# equals L2's until plans exist, so a compact model changes the recorded level
+# and not yet the decision.
+# L2 (Ask me): the default.
+# L3 (Handle it) needs a project envelope that does not exist yet, so it has
+# no row. `max_level` caps every run, and a user who picks Handle it gets L2.
+
+version: 1
+
+modes:
+  guide: L0
+  ask: L2
+  handle: L3
+
+default_mode: ask
+
+# The mode used when the saved setting is not one of the modes above.
+invalid_mode: guide
+
+max_level: L2
+
+# Ceilings: a run's level is the lowest of the mode's level, `max_level` and
+# every ceiling that applies. A model tier or environment not listed has no
+# ceiling of its own. When the model is not known, the lowest model ceiling
+# applies.
+ceilings:
+  environment:
+    hub: L2      # until the run cell exists
+    local: L3
+  model_tier:
+    compact: L1  # no reliable tool calling
+
+levels:
+  L0: {R: ask,  W1: ask,  W2: ask, S: ask, X: ask, E: ask}
+  L1: {R: auto, W1: auto, W2: ask, S: ask, X: ask, E: ask}
+  L2: {R: auto, W1: auto, W2: ask, S: ask, X: ask, E: ask}

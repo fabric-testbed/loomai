@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import re
 import shutil
 import tempfile
@@ -603,8 +604,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workspace", type=Path, default=DEFAULT_WORKSPACE)
     parser.add_argument("--home", type=Path, default=DEFAULT_HOME)
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument("--harness", action="append", default=None,
+                        help="sync only this harness (repeatable); default all")
     args = parser.parse_args(argv)
-    result = sync_harness_defaults(args.shared_root, args.workspace, args.home)
+    result = sync_harness_defaults(args.shared_root, args.workspace, args.home, args.harness)
     if not args.quiet:
         print(json.dumps(result, indent=2, sort_keys=True))
     return 0
@@ -756,7 +759,7 @@ def reset_harness_defaults(
             text = _normalize_canonical_text(_read_text(canonical_path), actual_base, canonical_base)
             actual_path.write_text(text, encoding="utf-8")
             if _is_executable(canonical_path):
-                actual_path.chmod(0o755)
+                _set_mode(actual_path, 0o755)
             reset_files += 1
 
     if normalized in COMMAND_APPROVAL_HARNESSES and normalized != "claude":
@@ -1166,7 +1169,28 @@ def _render_opencode(
         was_enabled=approval.was_enabled("opencode"),
     )
     prune_stale_mcp_entries(workspace / "opencode.json", "mcp")
+    repair_opencode_temperatures(workspace / "opencode.json")
     _write_managed_text(workspace / "opencode" / "AGENTS.md", agents_md)
+
+
+def _opencode_model(model: dict[str, Any]) -> dict[str, Any]:
+    """A model entry in OpenCode's schema.
+
+    OpenCode's ``temperature`` on a model is a flag (does the model take one);
+    a number there makes it reject the whole config. A numeric temperature
+    goes in the model's ``options``, which OpenCode passes to the provider;
+    ``strip_temperature`` becomes ``temperature: false``.
+    """
+    out = dict(model)
+    value = out.get("temperature")
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        options = dict(out.get("options") or {})
+        options.setdefault("temperature", value)
+        out["options"] = options
+        out["temperature"] = True
+    if out.get("strip_temperature") is True:
+        out["temperature"] = False
+    return out
 
 
 def _opencode_providers() -> dict[str, Any]:
@@ -1179,9 +1203,43 @@ def _opencode_providers() -> dict[str, Any]:
                 "baseURL": provider["base_url"],
                 "apiKey": f"{{env:{provider['api_key_env']}}}",
             },
-            "models": provider["models"],
+            "models": {mid: _opencode_model(m) if isinstance(m, dict) else m
+                       for mid, m in provider["models"].items()},
         }
     return providers
+
+
+def repair_opencode_temperatures(config_path: Path) -> bool:
+    """Rewrite numeric model temperatures an older sync left in ``opencode.json``.
+
+    A sync keeps existing values over the defaults, so a file written before
+    :func:`_opencode_model` keeps the numbers OpenCode rejects. Returns True
+    when the file changed.
+    """
+    if not config_path.is_file():
+        return False
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return False
+    providers = config.get("provider") if isinstance(config, dict) else None
+    if not isinstance(providers, dict):
+        return False
+    changed = False
+    for provider in providers.values():
+        models = provider.get("models") if isinstance(provider, dict) else None
+        if not isinstance(models, dict):
+            continue
+        for mid, model in models.items():
+            if not isinstance(model, dict):
+                continue
+            fixed = _opencode_model(model)
+            if fixed != model:
+                models[mid] = fixed
+                changed = True
+    if changed:
+        config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return changed
 
 
 MANAGED_SCRIPT_MARKER = "# LoomAI-managed MCP wrapper — remove this line to keep local edits."
@@ -1210,20 +1268,38 @@ _RESOLVE_TOKEN_SH = """resolve_token_file() {
 
 
 def _mcp_remote_script(server: "MCPServer") -> str:
-    """Bash wrapper that launches `npx mcp-remote` against a remote server."""
+    """Bash wrapper that launches `npx mcp-remote` against a remote server.
+
+    A server that needs the FABRIC token is reached through the backend's
+    relay (``app.routes.mcp_relay``), which adds the token itself: the coding
+    agents run as a user that cannot read it (``LOOMAI_AGENT_BOUNDARY=1``),
+    and the token stays off the command line, where any process could read it.
+    """
     if server.auth != "fabric_token":
         return f"""#!/usr/bin/env bash
 {MANAGED_SCRIPT_MARKER}
 set -euo pipefail
 exec npx -y mcp-remote "{server.url}"
 """
-    return f"""#!/usr/bin/env bash
+    from app.routes.mcp_relay import is_relayed, relay_path
+
+    if not is_relayed(server):
+        # An operator's own server (ai.mcp_servers): the relay never sends the
+        # token to a host settings name, so this one reads the token itself
+        # and does not work for an agent behind the boundary
+        return f"""#!/usr/bin/env bash
 {MANAGED_SCRIPT_MARKER}
 set -euo pipefail
 {_RESOLVE_TOKEN_SH}
 TOKEN_FILE="$(resolve_token_file)"
 TOKEN="$(TOKEN_FILE="$TOKEN_FILE" python3 -c 'import json, os; print(json.load(open(os.environ["TOKEN_FILE"]))["id_token"])')"
 exec npx -y mcp-remote "{server.url}" --header "Authorization: Bearer ${{TOKEN}}"
+"""
+    return f"""#!/usr/bin/env bash
+{MANAGED_SCRIPT_MARKER}
+set -euo pipefail
+# The backend adds the FABRIC token; the call goes on to {server.url}
+exec npx -y mcp-remote "${{LOOMAI_URL:-http://127.0.0.1:8000}}{relay_path(server.name)}" --allow-http
 """
 
 
@@ -1239,11 +1315,11 @@ def _write_managed_script(path: Path, text: str) -> None:
         if MANAGED_SCRIPT_MARKER not in current:
             return
         if current == text:
-            path.chmod(0o755)
+            _set_mode(path, 0o755)
             return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
-    path.chmod(0o755)
+    _set_mode(path, 0o755)
 
 
 def sync_mcp_wrapper_scripts(workspace: Path) -> dict[str, Path]:
@@ -1315,6 +1391,7 @@ def _opencode_mcp(workspace: Path) -> dict[str, Any]:
             config[server.name] = {
                 "type": "local",
                 "command": list(server.command),
+                "environment": dict(server.env),
                 "enabled": True,
                 "timeout": 30000,
             }
@@ -1442,7 +1519,7 @@ def _render_goose(
                 "name": "loomai-harness",
                 "cmd": "python3",
                 "args": ["-m", "app.harness_mcp_server"],
-                "envs": {"LOOMAI_URL": "http://127.0.0.1:8000"},
+                "envs": {"PYTHONPATH": "/app", "LOOMAI_URL": "http://127.0.0.1:8000"},
                 "timeout": 3600,
             },
         },
@@ -2063,6 +2140,7 @@ def _render_claude(
         workspace / ".mcp.json", {"mcpServers": claude_mcp_servers(workspace)}
     )
     prune_stale_mcp_entries(workspace / ".mcp.json", "mcpServers")
+    _share_with_agent(workspace / ".mcp.json")
     for skill in skills:
         _write_if_missing(workspace / ".claude" / "commands" / f"{skill['id']}.md", skill["body"])
     for agent in agents:
@@ -2204,7 +2282,7 @@ def claude_mcp_servers(workspace: Path) -> dict[str, Any]:
             servers[server.name] = {
                 "command": server.command[0],
                 "args": list(server.command[1:]),
-                "env": {"LOOMAI_URL": "http://127.0.0.1:8000"},
+                "env": dict(server.env),
             }
             continue
         servers[server.name] = {"command": "bash", "args": [str(scripts[server.name])]}
@@ -2311,8 +2389,7 @@ def _merge_json_file(path: Path | str, defaults: dict[str, Any]) -> None:
         except json.JSONDecodeError:
             existing = {}
     merged = _merge_defaults(existing if isinstance(existing, dict) else {}, defaults)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    _write_text_if_changed(path, json.dumps(merged, indent=2, sort_keys=True) + "\n")
 
 
 def _merge_defaults(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
@@ -2325,6 +2402,20 @@ def _merge_defaults(existing: dict[str, Any], defaults: dict[str, Any]) -> dict[
     return merged
 
 
+def _write_text_if_changed(path: Path, text: str) -> bool:
+    """Write *text* unless the file already holds it; True when written.
+
+    With the agent boundary on, the agent re-renders the shared workspace on
+    its way to its own home; files the backend already wrote, and the agent may
+    not write, are then left alone instead of failing the sync.
+    """
+    if path.is_file() and path.read_text(encoding="utf-8", errors="replace") == text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return True
+
+
 def _write_managed_text(path: Path, text: str) -> None:
     if path.is_file():
         current = path.read_text(encoding="utf-8", errors="replace")
@@ -2332,8 +2423,7 @@ def _write_managed_text(path: Path, text: str) -> None:
             return
     if MANAGED_TEXT_MARKER not in text:
         text = f"{MANAGED_TEXT_MARKER}\n\n{text}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    _write_text_if_changed(path, text)
 
 
 def _write_managed_toml(path: Path, text: str) -> None:
@@ -2343,8 +2433,7 @@ def _write_managed_toml(path: Path, text: str) -> None:
             return
     if MANAGED_TOML_MARKER not in text:
         text = f"{MANAGED_TOML_MARKER}\n\n{text}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    _write_text_if_changed(path, text)
 
 
 def _write_managed_code(path: Path, text: str) -> None:
@@ -2354,8 +2443,38 @@ def _write_managed_code(path: Path, text: str) -> None:
             return
     if MANAGED_CODE_MARKER not in text:
         text = f"{MANAGED_CODE_MARKER}\n{text}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    _write_text_if_changed(path, text)
+
+
+def _share_with_agent(path: Path) -> None:
+    """With the agent boundary on, let group ``loomai`` read and write *path*.
+
+    A copy that kept a 0600 mode (a restored backup, a harness's own write)
+    also zeroes the ACL mask, so the start-up grant to the group stops
+    applying and the agent's harness cannot load the file.
+
+    The file is opened without following a link and changed only when it is
+    a regular file this process owns: a link the agent planted in its place
+    must never turn a credential group-readable.
+    """
+    from app.agent_boundary import boundary_on
+    if not boundary_on():
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return  # missing, or a link: leave it alone
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid():
+            os.fchmod(fd, 0o660)
+    finally:
+        os.close(fd)
+
+
+def _set_mode(path: Path, mode: int) -> None:
+    from app.agent_boundary import set_mode
+    set_mode(path, mode)
 
 
 def _write_managed_executable(path: Path, text: str) -> None:
@@ -2369,9 +2488,8 @@ def _write_managed_executable(path: Path, text: str) -> None:
             text = "\n".join([lines[0], MANAGED_SHELL_MARKER, *lines[1:]]) + "\n"
         else:
             text = f"{MANAGED_SHELL_MARKER}\n{text}"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
-    path.chmod(0o755)
+    if _write_text_if_changed(path, text) or not os.access(path, os.X_OK):
+        _set_mode(path, 0o755)
 
 
 def _write_if_missing(path: Path, text: str, *, mode: int | None = None) -> None:
@@ -2379,7 +2497,7 @@ def _write_if_missing(path: Path, text: str, *, mode: int | None = None) -> None
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         if mode is not None:
-            path.chmod(mode)
+            _set_mode(path, mode)
 
 
 def _looks_like_legacy_managed(text: str) -> bool:

@@ -3,6 +3,10 @@ import InAppSelect from './InAppSelect';
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import * as api from '../api/client';
+import AiKeyCard from './AiKeyCard';
+
+// What the server sends for a stored secret, and keeps the stored value for when sent back
+const SECRET_MASK = '********';
 import type { ConfigStatus, ProjectInfo, SliceKeySet, LoomAISettings, ToolConfigStatus, HarnessConfigStatusEntry, UserInfo } from '../types/fabric';
 import type { SettingTestResult, ToolInstallInfo } from '../api/client';
 import ToolInstallOverlay from './ToolInstallOverlay';
@@ -160,8 +164,6 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
   const [sshCommandLine, setSshCommandLine] = useState(
     'ssh -i {{ _self_.private_ssh_key_file }} -F {config_dir}/ssh_config {{ _self_.username }}@{{ _self_.management_ip }}'
   );
-  const [litellmApiKey, setLitellmApiKey] = useState('');
-  const [nrpApiKey, setNrpApiKey] = useState('');
   const [aiTools, setAiTools] = useState<Record<string, boolean>>({
     antigravity: false, codex: false, claude: false,
     aider: true, opencode: true, goose: true, crush: true, pi: true, deepagents: true,
@@ -404,6 +406,13 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
   const loadModels = useCallback(async () => {
     try { setAiModels(await api.getAiModels()); } catch { /* ignore */ }
   }, []);
+
+  // After a key is saved, removed or created: the badge and the model list.
+  // Not the settings: reloading them would reset every unsaved field on the page
+  const refreshAiKeys = async () => {
+    setTestResults((prev) => ({ ...prev, ai_server: null, nrp_server: null }));
+    await Promise.all([loadStatus(), loadModels()]);
+  };
 
   const loadAgents = useCallback(async () => {
     try { setAgentsList(await api.getAgents()); } catch { /* ignore */ }
@@ -695,8 +704,12 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
           slice_policy: { max_lease_hours: agentLeaseHours },
         },
         ai: {
-          fabric_api_key: litellmApiKey || settings?.ai.fabric_api_key || '',
-          nrp_api_key: nrpApiKey || settings?.ai.nrp_api_key || '',
+          // Keys are saved from their own cards (AiKeyCard). The page-wide save
+          // always sends the mask, which the server turns back into whatever is
+          // stored now, so a key saved or removed from its card after this page
+          // loaded is neither undone nor wiped
+          fabric_api_key: SECRET_MASK,
+          nrp_api_key: SECRET_MASK,
           ai_server_url: aiServerUrl,
           nrp_server_url: nrpServerUrl,
           custom_providers: customProviders,
@@ -744,12 +757,6 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
       // Save via unified settings API (writes settings.json + regenerates fabric_rc + ssh_config)
       await api.saveSettings(updatedSettings);
 
-      // The API-key fields are write-only — clear local input state once
-      // it's been sent to the server, otherwise hasUnsavedChanges keeps
-      // flagging "Unsaved" after a successful save.
-      setLitellmApiKey('');
-      setNrpApiKey('');
-
       // Also save via legacy endpoint to ensure FABlib reset happens
       const result = await api.saveConfig({
         project_id: selectedProject,
@@ -763,8 +770,8 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         log_file: logFile,
         avoid: Array.from(avoidSet).join(','),
         ssh_command_line: sshCommandLine,
-        litellm_api_key: litellmApiKey,
-        nrp_api_key: nrpApiKey,
+        litellm_api_key: '',
+        nrp_api_key: '',
       });
       if (result.configured) {
         setMessage({ text: 'Configuration saved! FABRIC is ready.', type: 'success' });
@@ -817,7 +824,9 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     }
   };
 
-  const TestButton = ({ testKey, label }: { testKey: string; label?: string }) => {
+  // A plain function, not a component: defined in render, a component would be
+  // a new type on every render and remount, swallowing clicks
+  const testButton = (testKey: string, label?: string) => {
     const isTesting = testingKeys.has(testKey);
     const result = testResults[testKey];
     return (
@@ -877,8 +886,6 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     const baselineAvoid = new Set(settings.fabric.avoid_sites || []);
     if (baselineAvoid.size !== avoidSet.size) return true;
     for (const s of avoidSet) if (!baselineAvoid.has(s)) return true;
-    if (litellmApiKey) return true;  // any new key input means pending change
-    if (nrpApiKey) return true;
     // Custom LLM providers — compare against the loaded baseline so adding,
     // editing, or removing a provider (or toggling its Codex flag) marks the
     // form dirty. Without this, the Save button stays disabled ("Saved").
@@ -892,7 +899,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
     federatedViewEnabled, chameleonEnabled, chameleonSshKey, chameleonPasswordUsername,
     chameleonPassword, chameleonSites, avoidSet,
     sphereEnabled, sphereGrpcEndpoint, sphereDefaultProject, sphereUsername, spherePassword,
-    litellmApiKey, nrpApiKey, customProviders, harnessCommandApproval, showTourOnLogin,
+    customProviders, harnessCommandApproval, showTourOnLogin,
   ]);
 
   const requestClose = useCallback(async () => {
@@ -1108,7 +1115,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         <div className="section-heading-row">
           <h3>FABRIC Token</h3>
           <div className="test-inline">
-            <TestButton testKey="token" label="Test Token" />
+            {testButton('token', 'Test Token')}
           </div>
         </div>
         <p>Upload a token file, or configure FABRIC credentials from the current token.</p>
@@ -1198,7 +1205,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         <div className="section-heading-row">
           <h3>Bastion Key</h3>
           <div className="test-inline">
-            <TestButton testKey="bastion_ssh" label="Test Bastion SSH" />
+            {testButton('bastion_ssh', 'Test Bastion SSH')}
           </div>
         </div>
         <p>Upload your FABRIC bastion private key (from the portal).</p>
@@ -1440,7 +1447,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         <div className="section-heading-row">
           <h3>FABRIC Hosts</h3>
           <div className="test-inline">
-            <TestButton testKey="fablib" label="Test FABlib" />
+            {testButton('fablib', 'Test FABlib')}
           </div>
         </div>
         <p>Credential Manager Host</p>
@@ -1510,7 +1517,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
         <div className="section-heading-row">
           <h3 data-help-id="settings.project">Projects</h3>
           <div className="test-inline">
-            <TestButton testKey="project" label="Test Project" />
+            {testButton('project', 'Test Project')}
           </div>
         </div>
         <p>Click a project to select it, then press <strong>Save</strong> to make it active. The eye toggle hides a project from the switcher.</p>
@@ -1583,7 +1590,7 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
   };
 
   const renderLLMs = () => {
-    const llmProjectMember = (allProjects || []).some(p => /^SERVICE\s*[-\u2013\u2014].*LLM/i.test(p.name));
+    const llmProjectMember = [...(allProjects || []), ...(projects || [])].some(p => /^SERVICE\s*[-\u2013\u2014].*LLM/i.test(p.name));
     const fabricKeyConfigured = !!status?.ai_api_key_set;
     const expiryDate = status?.ai_api_key_expires ? new Date(status.ai_api_key_expires) : null;
     const expiryValid = !!(expiryDate && !isNaN(expiryDate.getTime()));
@@ -1594,115 +1601,75 @@ export default function ConfigureView({ onConfigured, onClose, hiddenProjects, o
 
     return (
     <>
-      <div className="configure-section" data-tour-id="ai-api-key">
-        <h3>FABRIC AI API Key</h3>
-        <p data-help-id="settings.ai-api-key">
-          Key for FABRIC AI services (ai.fabric-testbed.net), used by LoomAI and all AI tools.
-          Free for FABRIC-LLM project members. Tokens last 30 days \u2014 if yours expired or was
-          deleted outside LoomAI, recreate it here (the old value cannot be recovered).
-        </p>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <input
-            type="password"
-            value={litellmApiKey}
-            onChange={(e) => setLitellmApiKey(e.target.value)}
-            placeholder="Paste a FABRIC AI API key, or use the button..."
-            style={{ flex: 1 }}
-          />
-          {fabricKeyConfigured && !litellmApiKey && (
-            fabricKeyExpired ? (
-              <span style={{ fontSize: 12, color: '#e25241', whiteSpace: 'nowrap' }}
-                    title={`Token${status?.ai_api_key_name ? ` '${status.ai_api_key_name}'` : ''} expired on ${expiryLabel} \u2014 recreate it`}>
-                {'\u26a0'} Expired {expiryLabel}
+      <div data-tour-id="ai-api-key" data-help-id="settings.ai-api-key">
+        <AiKeyCard
+          provider="fabric"
+          title="FABRIC AI API Key"
+          description={<>
+            Key for FABRIC AI services (ai.fabric-testbed.net), used by LoomAI and all AI tools.
+            Free for FABRIC-LLM project members. Tokens last 30 days {'\u2014'} if yours expired or was
+            deleted outside LoomAI, create a new one here (the old value cannot be recovered).
+          </>}
+          configured={fabricKeyConfigured}
+          expired={fabricKeyExpired}
+          detail={expiryLabel ? (fabricKeyExpired ? expiryLabel : `expires ${expiryLabel}`) : undefined}
+          onChanged={refreshAiKeys}
+          extra={<>
+            <button
+              className="btn-sm primary"
+              data-testid="ai-key-create-fabric"
+              disabled={creatingLlmKey || !status?.has_token}
+              onClick={async () => {
+                setCreatingLlmKey(true);
+                setLlmKeyMessage(null);
+                try {
+                  const result = await api.createLlmKey();
+                  const expires = result.expires_at ? new Date(result.expires_at) : null;
+                  const expiresText = expires && !isNaN(expires.getTime())
+                    ? ` (expires ${expires.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })})`
+                    : '';
+                  setLlmKeyMessage({ text: `${result.message}${expiresText}`, type: 'success' });
+                  await refreshAiKeys();
+                } catch (err: any) {
+                  setLlmKeyMessage({ text: err.message || 'Failed to create LLM key', type: 'error' });
+                } finally {
+                  setCreatingLlmKey(false);
+                }
+              }}
+            >
+              {creatingLlmKey
+                ? (fabricKeyConfigured ? 'Creating a new token\u2026' : 'Creating\u2026')
+                : (fabricKeyConfigured ? 'Replace with a new FABRIC LLM token' : 'Create a FABRIC LLM token')}
+            </button>
+            <span>
+              {!status?.has_token
+                ? 'Log in to FABRIC to create a token.'
+                : !llmProjectMember
+                  ? 'Creating a token needs membership in a SERVICE LLM project; you can still paste a key.'
+                  : 'LoomAI creates and stores the token for you.'}
+            </span>
+            {llmKeyMessage && (
+              <span style={{ color: llmKeyMessage.type === 'success' ? '#008e7a' : '#e25241' }} data-testid="ai-key-create-message">
+                {llmKeyMessage.text}
               </span>
-            ) : (
-              <span style={{ fontSize: 12, color: '#008e7a', whiteSpace: 'nowrap' }}
-                    title={status?.ai_api_key_name ? `Token '${status.ai_api_key_name}'` : undefined}>
-                {'\u2713'} Configured{expiryLabel ? ` \u00b7 expires ${expiryLabel}` : ''}
-              </span>
-            )
-          )}
-          <button
-            disabled={creatingLlmKey || !status?.has_token || !llmProjectMember}
-            onClick={async () => {
-              setCreatingLlmKey(true);
-              setLlmKeyMessage(null);
-              try {
-                const result = await api.createLlmKey();
-                const expires = result.expires_at ? new Date(result.expires_at) : null;
-                const expiresText = expires && !isNaN(expires.getTime())
-                  ? ` (expires ${expires.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })})`
-                  : '';
-                setLlmKeyMessage({ text: `${result.message}${expiresText}`, type: 'success' });
-                // Refresh config status to update the "Configured" badge
-                const cfg = await api.getConfig();
-                setStatus(cfg);
-                // Reload settings so the new key is in the settings state
-                // (prevents handleSave from overwriting it with stale empty value)
-                await loadSettings();
-              } catch (err: any) {
-                setLlmKeyMessage({ text: err.message || 'Failed to create LLM key', type: 'error' });
-              } finally {
-                setCreatingLlmKey(false);
-              }
-            }}
-            title={
-              !status?.has_token ? 'Login first to create an LLM key' :
-              !llmProjectMember ? 'Requires membership in a SERVICE LLM project' :
-              fabricKeyConfigured ? 'Mint a fresh FABRIC LLM token and replace the stored one' :
-              'Create a FABRIC LLM API key'
-            }
-            style={{ whiteSpace: 'nowrap', fontSize: 11, padding: '4px 8px' }}
-          >
-            {creatingLlmKey
-              ? (fabricKeyConfigured ? 'Recreating...' : 'Creating...')
-              : (fabricKeyConfigured ? 'Recreate LLM Token' : 'Create FABRIC LLM Token')}
-          </button>
-          <TestButton testKey="ai_server" label="Test" />
-        </div>
-        {llmKeyMessage && (
-          <p style={{ fontSize: 11, marginTop: 4, color: llmKeyMessage.type === 'success' ? '#008e7a' : '#e25241' }}>
-            {llmKeyMessage.text}
-          </p>
-        )}
-        {fabricKeyExpired && !llmKeyMessage && (
-          <p style={{ fontSize: 11, marginTop: 4, color: '#e25241' }}>
-            Your FABRIC LLM token has expired \u2014 AI models will fail until you recreate it.
-          </p>
-        )}
+            )}
+          </>}
+        />
       </div>
 
-      <div className="configure-section">
-        <h3>NRP API Key</h3>
-        <p data-help-id="settings.nrp-api-key">
-          Key for NRP LLM services (nrp.ai). Optional \u2014 adds additional models to all AI tools.
-        </p>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <input
-            type="password"
-            value={nrpApiKey}
-            onChange={(e) => setNrpApiKey(e.target.value)}
-            placeholder="Enter NRP API key..."
-            style={{ flex: 1 }}
-          />
-          {status?.nrp_api_key_set && !nrpApiKey && (
-            <span style={{ fontSize: 12, color: '#008e7a', whiteSpace: 'nowrap' }}>{'\u2713'} Configured</span>
-          )}
-          <a
-            href="https://nrp.ai/llmtoken/"
-            target="_blank"
-            rel="noopener noreferrer"
-            style={{
-              whiteSpace: 'nowrap', fontSize: 11, padding: '4px 8px',
-              background: 'var(--bg-secondary)', border: '1px solid var(--border-color)',
-              borderRadius: 4, color: 'var(--text-color)', textDecoration: 'none',
-              cursor: 'pointer', display: 'inline-block',
-            }}
-          >
-            Get NRP Token {'\u2197'}
-          </a>
-          <TestButton testKey="nrp_server" label="Test" />
-        </div>
+      <div data-help-id="settings.nrp-api-key">
+        <AiKeyCard
+          provider="nrp"
+          title="NRP API Key"
+          description="Key for NRP LLM services (nrp.ai). Optional \u2014 adds additional models to all AI tools."
+          configured={!!status?.nrp_api_key_set}
+          onChanged={refreshAiKeys}
+          extra={
+            <a href="https://nrp.ai/llmtoken/" target="_blank" rel="noopener noreferrer" className="btn-sm" style={{ textDecoration: 'none' }}>
+              Get an NRP token {'\u2197'}
+            </a>
+          }
+        />
       </div>
 
       <div className="configure-section">

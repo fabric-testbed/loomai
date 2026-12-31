@@ -169,7 +169,7 @@ async def spawn_page(
             # does not. Redirecting without a route sends the browser into a
             # /user/ -> hub -> login -> /user/ loop, so confirm the route is
             # there (restoring it if the pod is still alive) before we do.
-            if await ensure_route(username):
+            if await ensure_route(username, check_pod=True):
                 return RedirectResponse(url=f"/user/{safe_name}/", status_code=302)
             logger.warning(
                 "Server for %s is marked ready but has no usable proxy route; "
@@ -307,7 +307,7 @@ async def spawn_progress(
             # Same trap as spawn_page: a "ready" record means nothing if the
             # proxy lost the route. Only send the browser to the server once
             # the route is confirmed, otherwise fall through and respawn.
-            if await ensure_route(username):
+            if await ensure_route(username, check_pod=True):
                 yield f"data: {json.dumps({'event': 'ready', 'url': route_spec_for(username)})}\n\n"
                 return
             logger.warning(

@@ -395,7 +395,16 @@ async def create_terminal(body: CreateTerminalBody, request: Request):
     type="local": a shell in the container. type="ssh": a shell running `ssh`
     to a FABRIC node (held server-side, so the remote session persists across
     reloads).
+
+    Agents may not create one, whatever the gate's setting: each is a shell as
+    the backend's user (or with its keys), which would step around the
+    credential boundary. Attaching is refused to them too (``/ws/terminal/``,
+    :class:`app.request_actor.ActorMiddleware`).
     """
+    from app.request_actor import is_agent_request
+
+    if is_agent_request():
+        raise HTTPException(status_code=403, detail="Agents cannot create terminals")
     if body.type == "local":
         cwd = body.cwd if (body.cwd and os.path.isdir(body.cwd)) else _default_terminal_cwd()
         # Put the lazy-installed AI tools (claude, codex, aider, …) on PATH so

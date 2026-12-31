@@ -59,9 +59,14 @@ def test_sync_harness_defaults_renders_fresh_workspace(tmp_path: Path) -> None:
     gpt55 = opencode["provider"]["ai-renci"]["models"]["gpt-5.5"]
     assert gpt55["endpoint_style"] == "responses"
     assert gpt55["strip_temperature"] is True
+    assert gpt55["temperature"] is False  # OpenCode: the model takes no temperature
     assert gpt55["reasoning_effort"] == "medium"
     qwen = opencode["provider"]["fabric"]["models"]["qwen3-coder-30b"]
-    assert qwen["temperature"] == 0.3
+    # OpenCode's model temperature is a flag; the number goes to the provider in options
+    assert qwen["temperature"] is True and qwen["options"]["temperature"] == 0.3
+    for provider in opencode["provider"].values():
+        for model in provider["models"].values():
+            assert isinstance(model.get("temperature", True), bool)
     assert qwen["context_window"] == 262144
     gemma = opencode["provider"]["fabric"]["models"]["gemma-4-27b"]
     assert gemma["context_window"] == 262144
@@ -74,6 +79,10 @@ def test_sync_harness_defaults_renders_fresh_workspace(tmp_path: Path) -> None:
     assert "create-slice" in opencode["command"]
     assert "fabric-reports" in opencode["mcp"]
     assert "loomai-harness" in opencode["mcp"]
+    # Started from the workspace, the server only finds `app` through PYTHONPATH
+    assert opencode["mcp"]["loomai-harness"]["environment"] == {
+        "PYTHONPATH": "/app", "LOOMAI_URL": "http://127.0.0.1:8000",
+    }
     assert opencode["permission"]["edit"] == "deny"
     mapping = (workspace / ".loomai" / "harness-defaults" / "MAPPING.md").read_text(encoding="utf-8")
     assert "python3 -m app.harness_mcp_server" in mapping
@@ -209,6 +218,8 @@ def test_sync_harness_defaults_renders_fresh_workspace(tmp_path: Path) -> None:
     assert (workspace / ".goose" / "agents" / "fabric-slice-operator.md").is_file()
     claude_mcp = json.loads((workspace / ".mcp.json").read_text(encoding="utf-8"))
     assert claude_mcp["mcpServers"]["loomai-harness"]["command"] == "python3"
+    assert claude_mcp["mcpServers"]["loomai-harness"]["env"]["PYTHONPATH"] == "/app"
+    assert 'PYTHONPATH: "/app"' in goose_yaml or "PYTHONPATH: /app" in goose_yaml
     assert (home / ".config" / "crush" / "crush.json").is_file()
 
 
@@ -724,3 +735,80 @@ def test_sync_harness_defaults_is_idempotent(tmp_path: Path) -> None:
     second = (workspace / "opencode.json").read_text(encoding="utf-8")
 
     assert first == second
+
+
+def test_an_older_opencode_json_with_numeric_temperatures_is_repaired(tmp_path):
+    from app.harness_config import repair_opencode_temperatures
+
+    path = tmp_path / "opencode.json"
+    path.write_text(json.dumps({"provider": {"fabric": {"models": {
+        "a": {"temperature": 0.5},
+        "b": {"temperature": 0, "options": {"temperature": 0.2}},
+        "c": {"temperature": 0.1, "strip_temperature": True},
+        "d": {"temperature": True},
+    }}}, "model": "fabric/a"}))
+    assert repair_opencode_temperatures(path)
+    models = json.loads(path.read_text())["provider"]["fabric"]["models"]
+    assert models["a"] == {"temperature": True, "options": {"temperature": 0.5}}
+    assert models["b"]["options"]["temperature"] == 0.2  # the user's own option stays
+    assert models["c"]["temperature"] is False
+    assert models["d"] == {"temperature": True}
+    assert not repair_opencode_temperatures(path)  # nothing left to change
+
+
+def test_a_second_sync_leaves_unchanged_files_alone(tmp_path: Path) -> None:
+    """With the agent boundary on, the agent re-renders the shared workspace on
+    its way to its own home. Files the backend already wrote, which the agent
+    may not write, must not fail that sync."""
+    shared = _shared_assets(tmp_path)
+    workspace = tmp_path / "work"
+    home = tmp_path / "home"
+    with patch("app.harness_config._runtime_ai_settings", return_value={}):
+        sync_harness_defaults(shared, workspace, home)
+    launcher = workspace / "pi" / "pi-fabric"
+    mcp_json = workspace / ".mcp.json"
+    launcher.chmod(0o555)
+    mcp_json.chmod(0o444)
+    real_write = Path.write_text
+
+    def refuse(self, *a, **kw):  # noqa: ANN001 - the agent's view of fabric's files
+        if self in (launcher, mcp_json):
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_write(self, *a, **kw)
+
+    try:
+        with patch("app.harness_config._runtime_ai_settings", return_value={}), \
+                patch.object(Path, "write_text", refuse):
+            sync_harness_defaults(shared, workspace, tmp_path / "agent-home")
+    finally:
+        launcher.chmod(0o755)
+        mcp_json.chmod(0o644)
+
+
+def test_mcp_json_is_shared_with_the_agent_group(tmp_path: Path, monkeypatch) -> None:
+    """A 0600 copy (a restored backup) zeroes the ACL mask; the render reopens it."""
+    shared = _shared_assets(tmp_path)
+    workspace = tmp_path / "work"
+    with patch("app.harness_config._runtime_ai_settings", return_value={}):
+        sync_harness_defaults(shared, workspace, tmp_path / "home")
+    mcp_json = workspace / ".mcp.json"
+    mcp_json.chmod(0o600)
+    import app.agent_boundary as ab
+    monkeypatch.setattr(ab, "boundary_on", lambda: True)
+    with patch("app.harness_config._runtime_ai_settings", return_value={}):
+        sync_harness_defaults(shared, workspace, tmp_path / "home")
+    assert mcp_json.stat().st_mode & 0o777 == 0o660
+
+
+def test_mcp_json_repair_never_follows_a_link(tmp_path: Path, monkeypatch) -> None:
+    """A link the agent puts at .mcp.json must not make its target group-readable."""
+    from app.harness_config import _share_with_agent
+    import app.agent_boundary as ab
+    monkeypatch.setattr(ab, "boundary_on", lambda: True)
+    secret = tmp_path / "id_token.json"
+    secret.write_text("{}", encoding="utf-8")
+    secret.chmod(0o600)
+    link = tmp_path / ".mcp.json"
+    link.symlink_to(secret)
+    _share_with_agent(link)
+    assert secret.stat().st_mode & 0o777 == 0o600

@@ -25,7 +25,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.config import settings
 from app.db.models import Server, User
-from app.proxy.chp_client import add_route, get_routes
+from app.proxy.chp_client import add_route, delete_route, get_routes
 from app.spawner.kubespawner import get_pod_status
 from app.spawner.pod_template import sanitize_username
 
@@ -66,6 +66,7 @@ async def _current_route_specs() -> set[str]:
 async def ensure_route(
     username: str,
     known_routes: set[str] | None = None,
+    check_pod: bool = False,
 ) -> bool:
     """Ensure a proxy route exists for a user whose server should be running.
 
@@ -73,6 +74,11 @@ async def ensure_route(
         username: Hub username.
         known_routes: Pre-fetched set of normalized route specs, to avoid
             re-querying CHP once per user during a bulk sweep.
+        check_pod: Also confirm, when the route is present, that the pod
+            behind it still exists. The spawn paths pass True: a route left
+            behind by a pod that was deleted outside the hub would otherwise
+            send the browser round /user/ -> hub -> login -> /user/. The bulk
+            sweep leaves it False, to avoid a Kubernetes call per user.
 
     Returns:
         True if the route is present (or was successfully restored), False if
@@ -92,7 +98,21 @@ async def ensure_route(
         return False
 
     if _normalize(route_spec) in known_routes:
-        return True
+        if not check_pod:
+            return True
+        try:
+            status = await get_pod_status(username)
+        except Exception:
+            logger.warning("Could not read pod status for %s; trusting its route", username, exc_info=True)
+            return True
+        if status.get("phase") in _LIVE_PHASES:
+            return True
+        logger.warning("Removing stale route %s: its pod is %s", route_spec, status.get("phase"))
+        try:
+            await delete_route(route_spec)
+        except Exception:
+            logger.warning("Failed to remove stale route %s", route_spec, exc_info=True)
+        return False
 
     # Route is missing. Only re-add it if the pod is actually there to serve it.
     try:

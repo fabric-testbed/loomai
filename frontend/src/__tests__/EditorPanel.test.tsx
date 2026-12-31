@@ -21,6 +21,16 @@ vi.mock('../api/client', () => ({
   getChameleonNodeTypes: vi.fn().mockResolvedValue({ node_types: [] }),
   getChameleonImages: vi.fn().mockResolvedValue([]),
   renewLease: vi.fn(),
+  getL3Config: vi.fn().mockResolvedValue({ l3_config: {} }),
+  getIpHints: vi.fn().mockResolvedValue({ hints: {} }),
+  getBootConfig: vi.fn().mockResolvedValue({ uploads: [], commands: [], network: [] }),
+}));
+
+vi.mock('../components/SshKeyModal', () => ({
+  default: ({ nodeNames }: { nodeNames: string[] }) => <div data-testid="ssh-key-modal">{nodeNames.join(',')}</div>,
+}));
+vi.mock('../components/PublicIpModal', () => ({
+  default: ({ networkName }: { networkName: string }) => <div data-testid="public-ip-modal">{networkName}</div>,
 }));
 
 const facilityPorts: FacilityPortInfo[] = [
@@ -308,5 +318,91 @@ describe('EditorPanel lease renew panel', () => {
 
     expect(await screen.findByText('Renewed to the 6 h cap instead.')).toBeInTheDocument();
     expect(onSliceUpdated).toHaveBeenCalled();
+  });
+});
+
+describe('EditorPanel on a provisioned slice', () => {
+  const liveSlice = (overrides: Partial<SliceData> = {}): SliceData => ({
+    ...sliceData,
+    name: 'live-slice',
+    id: 'slice-live',
+    state: 'StableOK',
+    nodes: [{
+      name: 'vm1', site: 'AMST', host: '', cores: 4, ram: 16, disk: 50,
+      image: 'default_ubuntu_22', image_type: 'qcow2', management_ip: '192.0.2.5',
+      reservation_state: 'Active', error_message: '', username: 'ubuntu',
+      components: [], interfaces: [],
+    }],
+    networks: [{
+      name: 'net1', type: 'FABNetv4Ext', layer: 'L3', subnet: '23.134.233.240/28',
+      gateway: '23.134.233.241', public_ips: ['23.134.233.242'], interfaces: [],
+    }],
+    ...overrides,
+  });
+
+  afterEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('lets a provisioned VM gain components and networks and opens SSH key access', async () => {
+    renderPanel({
+      sliceData: liveSlice(), sliceName: 'live-slice',
+      selectedElement: { element_type: 'node', name: 'vm1' },
+    });
+
+    expect(await screen.findByTestId('editor-node-modify-hint')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add FABNetv4' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Delete Node' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('editor-node-ssh-keys'));
+    expect(screen.getByTestId('ssh-key-modal')).toHaveTextContent('vm1');
+
+    fireEvent.click(screen.getByRole('button', { name: /^Components/ }));
+    expect(screen.getByText('Add Component')).toBeInTheDocument();
+  });
+
+  it("keeps another member's slice read-only", async () => {
+    renderPanel({
+      sliceData: liveSlice({ read_only: true }), sliceName: 'live-slice',
+      selectedElement: { element_type: 'node', name: 'vm1' },
+    });
+
+    await screen.findByText('Mgmt IP');
+    expect(screen.queryByTestId('editor-node-modify-hint')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('editor-node-ssh-keys')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Components/ }));
+    expect(screen.queryByText('Add Component')).not.toBeInTheDocument();
+  });
+
+  it('opens the public IP dialog from an Ext network', async () => {
+    renderPanel({
+      sliceData: liveSlice(), sliceName: 'live-slice',
+      selectedElement: { element_type: 'network', name: 'net1' },
+    });
+
+    expect(await screen.findByTestId('editor-public-ips')).toHaveTextContent('23.134.233.242');
+    fireEvent.click(screen.getByTestId('editor-public-ips-button'));
+    expect(screen.getByTestId('public-ip-modal')).toHaveTextContent('net1');
+  });
+
+  it("hides public IPs and network deletion on another member's slice", async () => {
+    renderPanel({
+      sliceData: liveSlice({ read_only: true }), sliceName: 'live-slice',
+      selectedElement: { element_type: 'network', name: 'net1' },
+    });
+
+    await screen.findByText('23.134.233.240/28');
+    expect(screen.queryByTestId('editor-public-ips-button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete Network' })).not.toBeInTheDocument();
+  });
+
+  it('explains that public IPs wait for submit on a draft', async () => {
+    renderPanel({
+      sliceData: liveSlice({ state: 'Draft' }), sliceName: 'live-slice',
+      selectedElement: { element_type: 'network', name: 'net1' },
+    });
+
+    expect(await screen.findByText(/requested once the slice is submitted/)).toBeInTheDocument();
+    expect(screen.queryByTestId('editor-public-ips-button')).not.toBeInTheDocument();
   });
 });

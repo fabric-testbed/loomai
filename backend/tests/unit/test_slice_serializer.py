@@ -234,6 +234,15 @@ class TestSerializeNetwork:
         assert result["subnet"] == "192.168.1.0/24"
         assert result["gateway"] == "192.168.1.1"
 
+    def test_network_serializes_bandwidth_and_route_hops(self):
+        net = MockNetworkService(name="ptp", net_type="L2PTP")
+        net.set_bandwidth(25)
+        net._interfaces = [MockInterface(name="n1-nic1-p1"), MockInterface(name="n2-nic1-p1")]
+        net.set_l2_route_hops(["STAR", "TACC"])
+        result = serialize_network(net)
+        assert result["bandwidth"] == 25
+        assert result["route_hops"] == ["STAR", "TACC"]
+
 
 # ---------------------------------------------------------------------------
 # slice_to_dict
@@ -302,6 +311,8 @@ class TestSliceToDict:
             "layer": "L2",
             "subnet": "",
             "gateway": "",
+            "bandwidth": None,
+            "route_hops": None,
             "public_ips": [],
             "interfaces": [
                 result["nodes"][0]["interfaces"][0],
@@ -386,3 +397,52 @@ def test_label_public_ips(net_type, labels, expected):
     from app.slice_serializer import _label_public_ips
 
     assert _label_public_ips(net_type, labels) == expected
+
+
+class TestNetworkSettingsFromFim:
+    """Bandwidth and route hops are read from a real FIM network service.
+
+    A draft is serialized from the FIM topology, so these must work on the FIM
+    object itself, not only through a FABlib network.
+    """
+
+    @staticmethod
+    def _fim_net():
+        from fim.user import ComponentModelType, ServiceType
+        from fim.user.topology import ExperimentTopology
+
+        topo = ExperimentTopology()
+        ifaces = []
+        for name, site in (("n1", "RENC"), ("n2", "UKY")):
+            node = topo.add_node(name=name, site=site)
+            nic = node.add_component(name="nic1", model_type=ComponentModelType.SmartNIC_ConnectX_6)
+            ifaces.append(nic.interface_list[0])
+        return topo.add_network_service(name="net1", nstype=ServiceType.L2PTP, interfaces=ifaces)
+
+    def test_unset_bandwidth_and_hops_are_none(self):
+        from app.slice_serializer import _network_bandwidth, _network_route_hops
+
+        net = self._fim_net()
+        assert _network_bandwidth(net) is None
+        assert _network_route_hops(net) is None
+
+    def test_reads_bandwidth_and_ordered_hops(self):
+        from fim.slivers.capacities_labels import Capacities
+        from fim.slivers.path_info import ERO, Path
+
+        from app.slice_serializer import _network_bandwidth, _network_route_hops
+
+        net = self._fim_net()
+        path = Path()
+        path.set_symmetric(["LBNL", "STAR"])
+        ero = ERO()
+        ero.set(payload=path)
+        net.set_properties(ero=ero, capacities=Capacities(bw=5))
+        assert _network_bandwidth(net) == 5
+        assert _network_route_hops(net) == ["LBNL", "STAR"]
+
+    def test_fablib_network_without_bandwidth_is_none_not_one(self):
+        # FABlib's get_bandwidth answers 1 when nothing was set.
+        net = MockNetworkService(name="ptp", net_type="L2PTP")
+        assert net.get_bandwidth() == 1
+        assert serialize_network(net)["bandwidth"] is None

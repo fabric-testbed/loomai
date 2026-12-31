@@ -46,6 +46,12 @@ auth:
     host: cm.fabric-testbed.net
     tokenLifetime: 4
     scope: all
+  # Orchestrator and bastion the hub hands to user pods (bare host names).
+  # Point all four at one environment, e.g. beta, to run a test hub.
+  fabricOrchestrator:
+    host: orchestrator.fabric-testbed.net
+  fabricBastion:
+    host: bastion.fabric-testbed.net
   fabricCoreAPI:
     host: "https://uis.fabric-testbed.net"
     bearerToken: ""

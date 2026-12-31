@@ -203,6 +203,15 @@ class TestOpenCodeConfig:
         assert "_default" in config
         assert "_allowed" in config
 
+    def test_build_writes_temperature_in_opencode_schema(self):
+        # OpenCode rejects the whole config if a model's temperature is a number
+        from app.routes.ai_terminal import _build_opencode_config
+        config = _build_opencode_config("test-key")
+        for provider in config["provider"].values():
+            for model in provider["models"].values():
+                if isinstance(model, dict) and "temperature" in model:
+                    assert isinstance(model["temperature"], bool), model
+
 
 class TestAiderSeeding:
     def test_creates_agents_md(self):

@@ -284,9 +284,22 @@ auth:
     host: cm.fabric-testbed.net
     tokenLifetime: 4          # Token lifetime in hours
     scope: all
+  fabricOrchestrator:
+    host: orchestrator.fabric-testbed.net
+  fabricBastion:
+    host: bastion.fabric-testbed.net
   allowedUsers: []            # Whitelist (empty = allow all authorized)
   blockedUsers: []            # Blacklist
 ```
+
+The hub hands the Credential Manager, orchestrator, Core API and bastion
+hosts to each user pod as bare host names, and a new user's LoomAI settings
+(and `fabric_rc`) start from them. To run a test hub against beta, set all
+four, for example `fabricCM.host: beta-2.fabric-testbed.net`,
+`fabricOrchestrator.host: beta-7.fabric-testbed.net` and
+`fabricCoreAPI.host: https://beta-3.fabric-testbed.net`. The Core API bearer
+token must be one that host accepts, and users' FABRIC tokens must come from
+the same environment. Settings saved before the change keep their hosts.
 
 ### Hub (`hub`)
 

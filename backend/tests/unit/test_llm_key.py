@@ -396,3 +396,93 @@ class TestCreateLlmKeyEndpoint:
             with pytest.raises(HTTPException) as exc:
                 await config_routes.create_llm_key(BackgroundTasks())
         assert exc.value.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Pasted keys: cleaned, checked with the provider, saved and removed per provider
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeApiKey:
+    @pytest.mark.parametrize("raw", [
+        "sk-abc12345", "  sk-abc12345\n", '"sk-abc12345"', "'sk-abc12345'", "Bearer sk-abc12345",
+        "FABRIC_AI_API_KEY=sk-abc12345", "export FABRIC_AI_API_KEY='sk-abc12345'\n", "`sk-abc12345`",
+    ])
+    def test_what_copying_adds_is_removed(self, raw):
+        assert config_routes.normalize_api_key(raw) == "sk-abc12345"
+
+    @pytest.mark.parametrize("raw, why", [
+        ("", "Paste a key"),
+        ("********", "placeholder"),
+        ("sk-abc 12345", "spaces or line breaks"),
+        ("sk-abc\n12345", "spaces or line breaks"),
+        ("sk-abcé12345", "characters"),
+        ("short", "too short"),
+    ])
+    def test_what_cannot_be_a_key_is_refused_with_a_reason(self, raw, why):
+        with pytest.raises(ValueError, match=why):
+            config_routes.normalize_api_key(raw)
+
+
+class TestAiKeyRoutes:
+    @pytest.fixture
+    def client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        app = FastAPI()
+        app.include_router(config_routes.router)
+        with patch("app.routes.ai_terminal.propagate_ai_configs"), \
+             patch("app.routes.ai_terminal.refresh_live_ai_tools"):
+            yield TestClient(app)
+
+    def _probe(self, status_code, models=3):
+        return patch.object(config_routes.fabric_client, "get", new=AsyncMock(
+            return_value=_response(status_code, {"data": [{}] * models})))
+
+    def test_an_accepted_key_is_stored_clean_and_drops_a_created_keys_metadata(self, client):
+        settings = sm.load_settings()
+        settings["ai"].update(fabric_api_key="sk-old-created", fabric_api_key_name="loomai-old",
+                              fabric_api_key_expires="2027-01-01T00:00:00+00:00")
+        sm.save_settings(settings)
+        with self._probe(200) as get:
+            r = client.put("/api/config/ai-key/fabric", json={"api_key": " Bearer sk-pasted-123\n"})
+        assert r.status_code == 200 and r.json()["checked"] and r.json()["model_count"] == 3
+        assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer sk-pasted-123"
+        ai = sm.load_settings()["ai"]
+        assert ai["fabric_api_key"] == "sk-pasted-123"
+        assert ai["fabric_api_key_name"] == "" and ai["fabric_api_key_expires"] == ""
+
+    def test_a_rejected_key_is_not_stored_even_when_forced(self, client):
+        with self._probe(401):
+            r = client.put("/api/config/ai-key/nrp", json={"api_key": "sk-wrong-123", "force": True})
+        assert r.status_code == 400 and "rejected" in r.json()["detail"]
+        assert sm.load_settings()["ai"]["nrp_api_key"] == ""
+
+    def test_an_unreachable_provider_stores_only_when_forced(self, client):
+        with self._probe(503):
+            r = client.put("/api/config/ai-key/nrp", json={"api_key": "sk-maybe-123"})
+            assert r.status_code == 400 and "not saved" in r.json()["detail"]
+            r = client.put("/api/config/ai-key/nrp", json={"api_key": "sk-maybe-123", "force": True})
+        assert r.status_code == 200 and not r.json()["checked"]
+        assert sm.load_settings()["ai"]["nrp_api_key"] == "sk-maybe-123"
+
+    def test_a_malformed_key_never_reaches_the_provider(self, client):
+        with self._probe(200) as get:
+            r = client.put("/api/config/ai-key/fabric", json={"api_key": "sk two words"})
+        assert r.status_code == 400 and "spaces" in r.json()["detail"]
+        get.assert_not_called()
+
+    def test_remove_clears_the_key(self, client):
+        settings = sm.load_settings()
+        settings["ai"]["nrp_api_key"] = "sk-stored-123"
+        sm.save_settings(settings)
+        assert client.delete("/api/config/ai-key/nrp").status_code == 200
+        assert sm.load_settings()["ai"]["nrp_api_key"] == ""
+        assert client.delete("/api/config/ai-key/other").status_code == 404
+
+    def test_the_test_button_can_try_a_key_before_it_is_saved(self, client):
+        with self._probe(200, models=5) as get:
+            r = client.post("/api/settings/test/ai_server", json={"api_key": "'sk-candidate-1'"})
+        assert r.json()["ok"] and r.json()["model_count"] == 5
+        assert get.call_args.kwargs["headers"]["Authorization"] == "Bearer sk-candidate-1"
+        assert sm.load_settings()["ai"]["fabric_api_key"] == ""  # testing stores nothing

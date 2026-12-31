@@ -513,6 +513,9 @@ async def _run_post_install_hook(tool_id: str, progress_callback=None) -> None:
         workspace = Path(get_storage_dir())
         home = Path(os.path.expanduser("~"))
         sync_harness_defaults(workspace=workspace, home=home, harnesses=[tool_id])
+        from app.routes.ai_terminal import _sync_agent_home, agents_run_separately
+        if agents_run_separately():
+            _sync_agent_home(str(workspace), [tool_id])
         display_name = TOOL_REGISTRY.get(tool_id, {}).get("display_name", tool_id)
         if progress_callback:
             await progress_callback(f"{display_name} LoomAI harness defaults synchronized.\r\n")

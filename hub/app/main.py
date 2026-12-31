@@ -20,7 +20,7 @@ from app.culler.idle_culler import start_culler, stop_culler
 from app.proxy.reconciler import ensure_route, start_reconciler, stop_reconciler
 from app.db.session import async_session_maker, init_db
 from app.proxy.chp_client import add_route
-from app.routes import activity, admin, archive_api, auth_check, health, login, metrics, spawn
+from app.routes import activity, admin, archive_api, auth_check, health, login, metrics, record_anchors, spawn
 
 logging.basicConfig(
     level=logging.INFO,
@@ -99,6 +99,7 @@ app.include_router(admin.router)
 app.include_router(archive_api.router)
 app.include_router(activity.router)
 app.include_router(metrics.router)
+app.include_router(record_anchors.router)
 
 # Root redirect → login
 @app.get("/")

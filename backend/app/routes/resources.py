@@ -250,14 +250,26 @@ def _site_dict_to_api(site: dict, hosts_data: list[dict]) -> dict[str, Any]:
     }
 
 
-def _fetch_sites_sync() -> list[dict[str, Any]]:
+def _refreshed_resources(fablib: Any, *, force: bool = False) -> Any:
+    """FABlib's resources, re-read from FABRIC.
+
+    FABlib keeps the resources object it built first and hands it back unchanged
+    unless asked to update, so without this every site, host and link figure
+    stays as it was when the backend first asked. Callers are the call manager's
+    fetchers, which already limit how often this runs. ``force`` also bypasses
+    the caches between FABlib and the orchestrator.
+    """
+    return fablib.get_resources(update=True, force_refresh=force)
+
+
+def _fetch_sites_sync(force: bool = False) -> list[dict[str, Any]]:
     """Fetch sites from FABlib using ResourcesV2 data APIs (plain dicts).
 
     Uses list_sites() and _hosts_data instead of iterating FIM topology
     objects, avoiding thread-safety issues with the NetworkX graph.
     """
     fablib = get_fablib()
-    resources = fablib.get_resources()
+    resources = _refreshed_resources(fablib, force=force)
 
     # ResourcesV2: _sites_data is a list of dicts, _hosts_data likewise
     hosts_data = getattr(resources, '_hosts_data', []) or []
@@ -275,10 +287,10 @@ def _fetch_sites_sync() -> list[dict[str, Any]]:
     return sites
 
 
-def _fetch_sites_locked() -> list[dict[str, Any]]:
+def _fetch_sites_locked(force: bool = False) -> list[dict[str, Any]]:
     """Fetch sites with lock held (used as call manager fetcher)."""
     with _fablib_lock:
-        return _fetch_sites_sync()
+        return _fetch_sites_sync(force)
 
 
 def get_cached_sites() -> list[dict[str, Any]]:
@@ -310,7 +322,7 @@ def get_fresh_sites() -> list[dict[str, Any]]:
     """
     mgr = get_call_manager()
     mgr.invalidate("sites")
-    result = _fetch_sites_locked()
+    result = _fetch_sites_locked(force=True)
     # store() clears the invalidated flag; writing the entry fields directly
     # would leave it marked invalidated and never served.
     mgr.store("sites", result)
@@ -332,39 +344,132 @@ async def list_sites(max_age: float = Query(_RESOURCE_TTL, ge=0)) -> list[dict[s
     )
 
 
-def _fetch_links_locked() -> list[dict[str, Any]]:
-    """Fetch backbone links using ResourcesV2 _links_data (plain dicts).
+def _fablib_links_by_name(resources: Any) -> dict[str, Any]:
+    """Per-link capacity from FABlib's backbone link graph, keyed by link name.
 
-    Each link dict has a ``sites`` list (e.g. ['CERN', 'AMST']) plus
-    bandwidth info.  No FIM topology iteration needed.
+    FABlib reads each link from the advertised FIM topology: ``capacity`` is the
+    link's total, ``allocated`` what existing reservations hold, ``port_limit``
+    the slowest endpoint port, and ``usable`` what one new reservation can get
+    (None when unknown). Returns {} when this FABlib has no link graph (older
+    than 2.0.10) or the topology cannot be loaded, so every link is reported as
+    unknown rather than guessed from the summary.
     """
+    try:
+        graph = resources.get_link_graph()
+    except Exception as exc:
+        logger.warning("Could not load the backbone link graph: %s", exc)
+        return {}
+    return {link.name: link for link in graph.links}
+
+
+def _fetch_links_locked() -> list[dict[str, Any]]:
+    """Fetch backbone links, merged per site pair, with live capacity.
+
+    Sites, names and endpoint ports come from the resources summary
+    (``ResourcesV2._links_data``). Capacity, allocations, port speed and what a
+    new reservation can use come from FABlib's link graph (see
+    :func:`_fablib_links_by_name`); the summary's ``available_bandwidth`` is not
+    used because it does not subtract existing reservations.
+    """
+    def _coerce_number(value: float | None) -> float | int | None:
+        if value is None:
+            return None
+        if float(value).is_integer():
+            return int(value)
+        return value
+
+    def _sum_if_all_known(values: list[float | None]) -> float | None:
+        if not values or any(v is None for v in values):
+            return None
+        return float(sum(values))
+
     with _fablib_lock:
         fablib = get_fablib()
-        resources = fablib.get_resources()
+        resources = _refreshed_resources(fablib)
         raw = getattr(resources, '_links_data', None)
         if raw is None:
-            raw = resources.list_links(output='list') or []
-        seen: set[tuple[str, str]] = set()
-        links = []
-        for link in raw:
-            sites = link.get("sites", [])
+            raw = resources.list_links(output='list', quiet=True, pretty_names=False) or []
+        fablib_links = _fablib_links_by_name(resources)
+
+        by_pair: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for raw_link in raw:
+            if not isinstance(raw_link, dict):
+                continue
+
+            sites = raw_link.get("sites", [])
             if len(sites) < 2:
                 continue
-            site_a, site_b = sites[0].upper(), sites[1].upper()
-            if site_a == site_b:
+
+            try:
+                site_a = str(sites[0]).upper()
+                site_b = str(sites[1]).upper()
+            except Exception:
                 continue
-            pair = tuple(sorted([site_a, site_b]))
-            if pair in seen:
+
+            if not site_a or not site_b or site_a == site_b:
                 continue
-            seen.add(pair)
-            links.append({
+
+            pair = tuple(sorted((site_a, site_b)))
+
+            endpoints: list[dict[str, Any]] = []
+            for endpoint in raw_link.get("endpoints", []) or []:
+                if not isinstance(endpoint, dict):
+                    continue
+                endpoint_site = endpoint.get("site")
+                endpoint_port = endpoint.get("port")
+                endpoints.append({
+                    "site": str(endpoint_site).upper() if endpoint_site else None,
+                    "port": str(endpoint_port) if endpoint_port is not None else None,
+                })
+
+            fl = fablib_links.get(raw_link.get("name"))
+            capacity = fl.capacity if fl is not None else None
+            allocated = fl.allocated if capacity is not None else None
+            available = max(0.0, capacity - allocated) if capacity is not None else None
+
+            link_entry = {
+                "name": raw_link.get("name"),
+                "port_speed": _coerce_number(fl.port_limit if fl is not None else None),
+                "reservable_bandwidth": _coerce_number(fl.usable if fl is not None else None),
+                "bandwidth": _coerce_number(capacity),
+                "available_bandwidth": _coerce_number(available),
+                "allocated_bandwidth": _coerce_number(allocated),
+                "layer": raw_link.get("layer", ""),
+                "endpoints": endpoints,
+            }
+
+            pair_entry = by_pair.setdefault(pair, {
                 "site_a": pair[0],
                 "site_b": pair[1],
-                "bandwidth": link.get("bandwidth", 0),
-                "available_bandwidth": link.get("available_bandwidth", 0),
-                "layer": link.get("layer", ""),
+                "layer": raw_link.get("layer", ""),
+                "links": [],
             })
-        return links
+            pair_entry["links"].append(link_entry)
+            if not pair_entry.get("layer") and raw_link.get("layer"):
+                pair_entry["layer"] = raw_link.get("layer")
+
+        result: list[dict[str, Any]] = []
+        for pair in sorted(by_pair.keys()):
+            item = by_pair[pair]
+            links = item["links"]
+            available = [l["available_bandwidth"] for l in links]
+            item["bandwidth"] = _coerce_number(_sum_if_all_known([l["bandwidth"] for l in links]))
+            item["available_bandwidth"] = _coerce_number(_sum_if_all_known(available))
+            item["allocated_bandwidth"] = _coerce_number(
+                _sum_if_all_known([l["allocated_bandwidth"] for l in links]))
+            item["min_available_bandwidth"] = (
+                _coerce_number(min(available)) if None not in available and available else None)
+            # A reservation uses one physical link, so the pair's usable figure is the
+            # best single link -- never the sum of parallel links.
+            reservable = [l["reservable_bandwidth"] for l in links
+                          if l["reservable_bandwidth"] is not None]
+            item["max_reservable_bandwidth"] = max(reservable) if reservable else None
+            # A parallel link of unknown capacity might carry more than the best known one.
+            item["unknown_alternative"] = bool(reservable) and len(reservable) < len(links)
+            result.append(item)
+
+        return result
 
 
 @router.get("/links")
@@ -379,6 +484,104 @@ async def list_links(max_age: float = Query(_RESOURCE_TTL, ge=0)) -> list[dict[s
     )
 
 
+
+
+def _clean_path(path: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A FABlib path evaluation with whole numbers as ints; unknown stays null."""
+    if path is None:
+        return None
+
+    def num(value: Any) -> float | int | None:
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return None
+        if value != value or value in (float("inf"), float("-inf")):
+            return None
+        return int(value) if float(value).is_integer() else value
+
+    return {
+        "path": list(path.get("path") or []),
+        "route_hops": list(path.get("route_hops") or []),
+        "bottleneck": num(path.get("bottleneck")),
+        "hops": [
+            {
+                "from": hop.get("from"),
+                "to": hop.get("to"),
+                "link": hop.get("link"),
+                "capacity": num(hop.get("capacity")),
+                "allocated": num(hop.get("allocated")),
+                "port_speed": num(hop.get("port_speed")),
+                "usable": num(hop.get("usable")),
+                "unknown_alternative": bool(hop.get("unknown_alternative")),
+            }
+            for hop in path.get("hops") or []
+        ],
+    }
+
+
+def _fetch_link_paths_locked(
+    source: str,
+    dest: str,
+    bandwidth: float | None,
+    hops: list[str] | None,
+    max_hops: int,
+    limit: int,
+) -> dict[str, Any]:
+    """Backbone paths between two sites, from FABlib's link graph.
+
+    ``paths`` meet ``bandwidth`` on known capacity (all fully known paths when
+    no bandwidth is given), ``unknown`` might once unknown capacity is counted,
+    ``widest`` is the known path with the largest bottleneck. ``selected`` is the
+    path through ``hops`` (the direct path when ``hops`` is empty), or null when
+    ``hops`` was not given. A hop between sites with no direct link has a null
+    ``link``. Raises LookupError for a site with no backbone link data.
+    """
+    with _fablib_lock:
+        graph = get_fablib().get_resources().get_link_graph()
+        known = set(graph.sites())
+        for site in [source, dest, *(hops or [])]:
+            if site not in known:
+                raise LookupError(f"No backbone link data for site {site}")
+        found = graph.find_paths(source, dest, bandwidth=bandwidth, max_hops=max_hops, limit=limit)
+        selected = graph.evaluate([source, *hops, dest]) if hops is not None else None
+    return {
+        "source": source,
+        "dest": dest,
+        "bandwidth": bandwidth,
+        "paths": [_clean_path(p) for p in found.get("paths") or []],
+        "unknown": [_clean_path(p) for p in found.get("unknown") or []],
+        "widest": _clean_path(found.get("widest")),
+        "selected": _clean_path(selected),
+    }
+
+
+@router.get("/links/paths")
+async def list_link_paths(
+    source: str = Query(..., min_length=1, max_length=32),
+    dest: str = Query(..., min_length=1, max_length=32),
+    bandwidth: float | None = Query(None, gt=0),
+    hops: str | None = Query(None, max_length=256),
+    max_hops: int = Query(6, ge=1, le=8),
+    limit: int = Query(5, ge=1, le=10),
+) -> dict[str, Any]:
+    """Backbone paths between two sites, with per-hop capacity and the bottleneck.
+
+    ``hops`` is a comma-separated ordered list of intermediate sites (empty for
+    the direct path); when given, ``selected`` evaluates that route.
+    """
+    source, dest = source.strip().upper(), dest.strip().upper()
+    if source == dest:
+        raise HTTPException(status_code=400, detail="source and dest must be different sites")
+    hop_list = None if hops is None else [h.strip().upper() for h in hops.split(",") if h.strip()]
+    if hop_list is not None and (source in hop_list or dest in hop_list or len(set(hop_list)) != len(hop_list)):
+        raise HTTPException(status_code=400, detail="hops must be distinct sites other than source and dest")
+    try:
+        return await run_in_fablib_pool(
+            lambda: _fetch_link_paths_locked(source, dest, bandwidth, hop_list, max_hops, limit))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AttributeError as exc:
+        # FABlib older than 2.0.10 has no link graph.
+        raise HTTPException(status_code=501, detail="This FABlib has no backbone link graph") from exc
 
 
 @router.get("/sites/{site_name}/hosts")

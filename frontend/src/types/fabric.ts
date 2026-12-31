@@ -70,6 +70,8 @@ export interface SliceNetwork {
   layer: string;
   subnet: string;
   gateway: string;
+  bandwidth?: number | null;
+  route_hops?: string[] | null;
   /** Public IPs FABRIC granted to a FABNetv4Ext/FABNetv6Ext network. */
   public_ips?: string[];
   interfaces: SliceInterface[];
@@ -306,9 +308,72 @@ export interface HostInfo {
   components: Record<string, { available: number; capacity: number }>;
 }
 
+/** One hop of a backbone path. Null numbers are unknown, never zero. */
+export interface BackbonePathHop {
+  from: string;
+  to: string;
+  /** Null when the two sites have no direct backbone link. */
+  link: string | null;
+  capacity: number | null;
+  allocated: number | null;
+  port_speed: number | null;
+  /** Gbps a new reservation can use on this hop. */
+  usable: number | null;
+  /** A parallel link of unknown capacity might carry more than `usable`. */
+  unknown_alternative: boolean;
+}
+
+export interface BackbonePath {
+  /** Sites from source to destination. */
+  path: string[];
+  /** Intermediate sites, as used for L2PTP route hops. */
+  route_hops: string[];
+  hops: BackbonePathHop[];
+  /** Narrowest hop in Gbps; null when any hop is unknown. */
+  bottleneck: number | null;
+}
+
+export interface BackbonePathsResult {
+  source: string;
+  dest: string;
+  bandwidth: number | null;
+  /** Paths that carry `bandwidth` on known capacity (all known paths when no bandwidth was given). */
+  paths: BackbonePath[];
+  /** Paths that might carry it, because a hop's capacity is unknown. */
+  unknown: BackbonePath[];
+  /** The known path with the largest bottleneck, whether or not it is enough. */
+  widest: BackbonePath | null;
+  /** The route through the requested hops; null when no hops were asked about. */
+  selected: BackbonePath | null;
+}
+
 export interface LinkInfo {
   site_a: string;
   site_b: string;
+  bandwidth?: number | null;
+  available_bandwidth?: number | null;
+  allocated_bandwidth?: number | null;
+  min_available_bandwidth?: number | null;
+  /** Best single link's reservable bandwidth: what one L2PTP reservation can get. Null if unknown. */
+  max_reservable_bandwidth?: number | null;
+  /** True when a parallel link of unknown capacity might carry more than max_reservable_bandwidth. */
+  unknown_alternative?: boolean;
+  layer?: string;
+  links?: Array<{
+    name?: string | null;
+    /** Slowest endpoint port speed from the advertised topology (Gbps), null if not advertised. */
+    port_speed?: number | null;
+    /** Null when unknown, including when a port is slower than the advertised capacity. */
+    reservable_bandwidth?: number | null;
+    bandwidth?: number | null;
+    available_bandwidth?: number | null;
+    allocated_bandwidth?: number | null;
+    layer?: string;
+    endpoints?: Array<{
+      site?: string | null;
+      port?: string | null;
+    }>;
+  }>;
 }
 
 export interface ComponentResource {

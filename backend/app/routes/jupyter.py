@@ -18,6 +18,7 @@ from pydantic import BaseModel
 
 from app.error_envelope import error_detail, safe_error_detail
 from app.http_pool import fabric_client, ai_client
+from app.jupyter_auth import jupyter_token, launch_args
 from app.user_context import get_user_storage, register_user_changed_callback
 from app.tool_installer import is_tool_installed, get_tool_binary_path, get_tool_env
 
@@ -486,13 +487,13 @@ async def start_jupyter():
         return {"install_required": True, "tool": "jupyterlab", "status": "not_installed"}
 
     jupyter_bin = get_tool_binary_path("jupyterlab") or "jupyter"
+    token = jupyter_token()
     cmd = [
         jupyter_bin, "lab",
         "--no-browser",
         "--ip=0.0.0.0",
         f"--port={port}",
-        "--ServerApp.token=",
-        "--ServerApp.password=",
+        *launch_args(token),
         "--ServerApp.disable_check_xsrf=True",
         "--ServerApp.allow_origin=*",
         "--ServerApp.allow_remote_access=True",
@@ -504,6 +505,11 @@ async def start_jupyter():
 
     env = {**os.environ}
     env.update({k: v for k, v in get_tool_env().items() if k == "PATH"})
+    if token:
+        # In the environment, not on the command line (readable in /proc)
+        env["JUPYTER_TOKEN"] = token
+    else:
+        env.pop("JUPYTER_TOKEN", None)
 
     # Configure Jupyter AI with all eligible LLM providers (writes jupyter_server_config.py)
     _configure_jupyter_ai(env)

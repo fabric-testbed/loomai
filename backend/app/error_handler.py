@@ -104,6 +104,14 @@ def install_error_handlers(app: FastAPI) -> None:
             "code": "SLICE_READ_ONLY", "message": str(exc), "slice_id": exc.slice_id,
         }})
 
+    from app.agent_boundary import RefusedLink
+
+    @app.exception_handler(RefusedLink)
+    async def _refused_link_handler(request: Request, exc: RefusedLink) -> JSONResponse:
+        # Logged where it was refused (app.agent_boundary); not an internal error
+        return JSONResponse(status_code=403, content={"detail": "Refused: the path goes through a link "
+                                                                "the backend will not follow"})
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
         # A FABRIC token failure is the user's to fix (pick another project,

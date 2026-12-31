@@ -2,7 +2,15 @@
 # Entrypoint: fix volume ownership then start supervisord.
 # Runs as root so it can chown the mounted volume, then supervisord
 # launches backend and nginx as the fabric user.
-chown -R fabric:fabric /home/fabric/work 2>/dev/null || true
+if [ "${LOOMAI_AGENT_BOUNDARY:-}" = "1" ]; then
+    # Never change a link's owner: chown -R would make a link the agent
+    # planted look like one of fabric's own (app.agent_boundary)
+    # nor an agent's file: fabric's ownership must keep meaning "fabric wrote it"
+    find /home/fabric/work -xdev ! -type l ! -user "${LOOMAI_AGENT_USER:-agent}" \
+        -exec chown fabric:fabric {} + 2>/dev/null || true
+else
+    chown -R fabric:fabric /home/fabric/work 2>/dev/null || true
+fi
 
 # Root-run steps in this script inherit HOME=/home/fabric, so anything that
 # touches ~/.cache leaves it root-owned and user processes (matplotlib, pip)
@@ -12,11 +20,56 @@ chown -R fabric:fabric /home/fabric/work 2>/dev/null || true
 mkdir -p /home/fabric/.cache
 chown -R fabric:fabric /home/fabric/.cache 2>/dev/null || true
 
+# JupyterLab runs as fabric. With an empty token any local process, a coding
+# agent running as another user included, could start a kernel or terminal on
+# it with the backend's authority (WARP spec 05 A2.6). Give it a fresh random
+# token on every start, readable only by fabric: JupyterLab reads it into
+# JUPYTER_TOKEN (never the command line, which /proc shows to everyone), nginx
+# adds it to every request it proxies to JupyterLab (the browser never sees
+# it), and the backend reads it for its own calls (app/jupyter_auth.py).
+JUPYTER_TOKEN_FILE=/etc/loomai/jupyter-token
+install -d -m 0700 -o fabric -g fabric /etc/loomai
+(
+    umask 077
+    python3 -c 'import secrets; print(secrets.token_hex(32))' > "$JUPYTER_TOKEN_FILE"
+    printf 'proxy_set_header Authorization "token %s";\n' "$(cat "$JUPYTER_TOKEN_FILE")" \
+        > /etc/nginx/loomai-jupyter-auth.conf
+)
+chown fabric:fabric "$JUPYTER_TOKEN_FILE" /etc/nginx/loomai-jupyter-auth.conf
+chmod 600 "$JUPYTER_TOKEN_FILE" /etc/nginx/loomai-jupyter-auth.conf
+
+# Credential boundary (WARP spec 05 A2.6), off unless LOOMAI_AGENT_BOUNDARY=1:
+# coding agents run as the `agent` user, locked out of the token, keys,
+# settings and record. The backend runs with umask 077 so what it creates
+# outside the shared workspace's default ACL (a new user's settings, say) is
+# private from the start, not only after the next restart.
+if [ "${LOOMAI_AGENT_BOUNDARY:-}" = "1" ]; then
+    if /app/scripts/agent_boundary.sh; then
+        grep -q '^umask=077' /etc/supervisor/conf.d/fabric-webui.conf || \
+            sed -i '/^\[program:backend\]/a umask=077' /etc/supervisor/conf.d/fabric-webui.conf
+        # Judge each request by its real transport peer: uvicorn otherwise
+        # replaces a loopback client with whatever X-Forwarded-For says, and
+        # an agent could pass for an outside person (app.peer_identity)
+        sed -i '/^command=uvicorn app.main:app/{/--no-proxy-headers/!s/$/ --no-proxy-headers/}' \
+            /etc/supervisor/conf.d/fabric-webui.conf
+    else
+        # Asked for and not set up: do not start with agents able to reach
+        # the token (the backend also refuses to launch agents then)
+        echo "==> agent_boundary.sh failed; refusing to start with LOOMAI_AGENT_BOUNDARY=1" >&2
+        exit 1
+    fi
+fi
+
 # If LOOMAI_BASE_PATH is set (K8s sub-path deployment), rewrite all asset
 # references in HTML and JS files to use the sub-path prefix, and generate
 # an nginx config that serves under the base path.
 if [ -n "$LOOMAI_BASE_PATH" ]; then
     echo "window.__LOOMAI_BASE_PATH = '${LOOMAI_BASE_PATH}';" > /usr/share/nginx/html/env-config.js
+    # Coding agents are offered on the hub only behind the credential boundary.
+    # Reaching this line with it requested means agent_boundary.sh passed (above).
+    if [ "${LOOMAI_AGENT_BOUNDARY:-}" = "1" ]; then
+        echo "window.__LOOMAI_AGENT_BOUNDARY = true;" >> /usr/share/nginx/html/env-config.js
+    fi
 
     # Rewrite /_next/ references in HTML and JS files to use the sub-path.
     # This ensures the browser fetches assets through /user/{uuid}/_next/...
@@ -86,8 +139,9 @@ server {
     location ${LOOMAI_BASE_PATH}/api/ {
         auth_request /_auth_check;
         proxy_pass http://127.0.0.1:8000/api/;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 300s;
@@ -98,11 +152,13 @@ server {
         auth_request /_auth_check;
         set \$jupyter_upstream http://127.0.0.1:8889;
         proxy_pass \$jupyter_upstream;
+        include /etc/nginx/loomai-jupyter-auth.conf;
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 604800s;
@@ -116,8 +172,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 604800s;
@@ -131,8 +188,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 604800s;
@@ -146,8 +204,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection \$connection_upgrade;
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto \$scheme;
         proxy_read_timeout 604800s;
@@ -161,8 +220,9 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Upgrade \$http_upgrade;
         proxy_set_header Connection "upgrade";
-        proxy_set_header Host \$host;
+        proxy_set_header Host \$http_host;
         proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-LoomAI-Peer \$remote_addr:\$remote_port;
         proxy_read_timeout 604800s;
         proxy_send_timeout 604800s;
         proxy_buffering off;
@@ -467,11 +527,30 @@ set -e
 # Non-existent dirs are harmless (tools install on first use).
 JL_STORAGE="\${FABRIC_STORAGE_DIR:-/home/fabric/work}"
 export PATH="\$JL_STORAGE/.ai-tools/venv/bin:\$JL_STORAGE/.ai-tools/npm/bin:\$HOME/.local/bin:\$PATH"
+# The token goes in the environment, never on the command line
+# With a token, also turn off jupyter_server_mcp (a Jupyter AI dependency): it
+# serves notebook tools, running code included, on localhost:3001 with no
+# authentication, outside the token (backend/app/jupyter_auth.py)
+# With the agent boundary on, also turn off the Jupyter AI personas: they start
+# coding agents as fabric, outside the boundary (WARP spec 05 A2.6).
+TOKEN_ARGS=(--ServerApp.token=)
+EXT_OFF=""
+if [ -s ${JUPYTER_TOKEN_FILE} ]; then
+    export JUPYTER_TOKEN="\$(cat ${JUPYTER_TOKEN_FILE})"
+    TOKEN_ARGS=()
+    EXT_OFF="'jupyter_server_mcp': False"
+fi
+if [ "\${LOOMAI_AGENT_BOUNDARY:-}" = "1" ]; then
+    EXT_OFF="\${EXT_OFF:+\$EXT_OFF, }'jupyter_ai_persona_manager': False, 'jupyter_ai_acp_client': False"
+fi
+if [ -n "\$EXT_OFF" ]; then
+    TOKEN_ARGS+=("--ServerApp.jpserver_extensions={\$EXT_OFF}")
+fi
 exec jupyter lab \\
     --no-browser \\
     --ip=${JUPYTER_IP} \\
     --port=8889 \\
-    --ServerApp.token= \\
+    "\${TOKEN_ARGS[@]}" \\
     --ServerApp.password= \\
     --ServerApp.disable_check_xsrf=True \\
     --ServerApp.allow_origin='*' \\

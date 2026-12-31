@@ -29,11 +29,15 @@ for _uv_name in ("uvicorn", "uvicorn.access", "uvicorn.error"):
     # messages bubble up to root which already has the timestamped formatter.
     _uv_logger.propagate = True
 
-from app.routes import slices, resources, terminal, config, metrics, files, templates, vm_templates, projects, recipes, experiments, http_proxy, tunnels, ai_terminal, ai_chat, ai_agents, ai_rag, ai_mcp, jupyter, artifacts, chameleon, chameleon_files, sphere, trovi, schedule, composite, monitoring, failures, slice_live_ops
+from app.routes import slices, resources, terminal, config, metrics, files, templates, vm_templates, projects, recipes, experiments, http_proxy, tunnels, ai_terminal, ai_chat, ai_agents, ai_rag, ai_mcp, mcp_relay, jupyter, artifacts, chameleon, chameleon_files, sphere, trovi, schedule, composite, monitoring, failures, slice_live_ops, policy as policy_routes, approvals as approvals_routes, record as record_routes, chat_history
 from app.auth import router as auth_router, AuthMiddleware, is_auth_enabled
 from app.tunnel_manager import get_tunnel_manager
 
 logger = logging.getLogger(__name__)
+
+# Credential boundary: never follow a link the agent user made (no-op when off)
+from app.agent_boundary import install_link_guard as _install_link_guard  # noqa: E402
+_install_link_guard()
 
 
 def _startup_storage():
@@ -329,6 +333,20 @@ async def lifespan(app: FastAPI):
     _startup_settings()
     _startup_ai_tools()
 
+    # FABlib's Orchestrator/Credential Manager calls say they come from LoomAI
+    try:
+        from app.request_actor import configure_fabric_client_headers
+        configure_fabric_client_headers()
+    except Exception:
+        logger.warning("FABRIC client headers not set (non-fatal)", exc_info=True)
+
+    # Slices created under agent tokens stay reachable by later agent tokens
+    try:
+        from app import agent_tokens
+        agent_tokens.install()
+    except Exception:
+        logger.warning("Agent-created slice recording not installed (non-fatal)", exc_info=True)
+
     # Fix the onboarding-funnel cohort (new vs pre-existing workspace) before
     # the user can create anything. No-op after the first boot.
     try:
@@ -587,7 +605,14 @@ async def lifespan(app: FastAPI):
 _enable_docs = os.environ.get("LOOMAI_ENABLE_DOCS", "").strip() == "1"
 _docs_kwargs = {} if _enable_docs else {"docs_url": None, "redoc_url": None, "openapi_url": None}
 
-app = FastAPI(title="LoomAI API", version="0.9.10", lifespan=lifespan, **_docs_kwargs)
+from fastapi import Depends as _Depends
+
+from app import rest_gate as _rest_gate
+
+# Every route: agent-marked requests are gated and recorded (WARP phase 1, app/rest_gate.py)
+app = FastAPI(title="LoomAI API", version="0.10.2", lifespan=lifespan,
+              dependencies=[_Depends(_rest_gate.gate)], **_docs_kwargs)
+app.add_exception_handler(_rest_gate.GateResponse, _rest_gate.gate_response_handler)
 
 from app.error_handler import install_error_handlers
 install_error_handlers(app)
@@ -617,7 +642,10 @@ app.add_middleware(AuthMiddleware)
 
 # Marks agent-initiated requests (X-LoomAI-Actor: agent) for the agent lease cap.
 from app.request_actor import ActorMiddleware
+app.add_middleware(_rest_gate.RestAuditMiddleware)  # inside the actor middleware
 app.add_middleware(ActorMiddleware)
+from app.peer_identity import ForwardedSchemeMiddleware  # noqa: E402
+app.add_middleware(ForwardedSchemeMiddleware)  # outermost: the scheme behind nginx with --no-proxy-headers
 
 app.include_router(auth_router)
 app.include_router(slices.router, prefix="/api")
@@ -629,6 +657,7 @@ app.include_router(ai_chat.router)
 app.include_router(ai_agents.router)
 app.include_router(ai_rag.router)
 app.include_router(ai_mcp.router)
+app.include_router(mcp_relay.router)
 app.include_router(terminal.router)
 app.include_router(config.router)
 app.include_router(files.router)
@@ -650,6 +679,10 @@ app.include_router(composite.router)
 app.include_router(composite.federated_router)
 app.include_router(monitoring.router)
 app.include_router(failures.router)
+app.include_router(policy_routes.router)
+app.include_router(approvals_routes.router)
+app.include_router(record_routes.router)
+app.include_router(chat_history.router)
 if os.environ.get("LOOMAI_CONTRACT_MODE", "").strip() == "1":
     from app.routes import contract_test
     app.include_router(contract_test.router)
@@ -747,11 +780,17 @@ async def health_detailed():
     # 5. Jupyter check
     try:
         import httpx
+        from app.jupyter_auth import auth_headers
+        from app.routes.jupyter import _jupyter_base_url, _jupyter_port
+        jport = _jupyter_port()
         async with httpx.AsyncClient(timeout=2.0) as client:
-            resp = await client.get("http://localhost:8889/api/status")
+            resp = await client.get(
+                f"http://127.0.0.1:{jport}{_jupyter_base_url()}api/status",
+                headers=auth_headers(),
+            )
         checks["jupyter"] = {
             "ok": resp.status_code == 200,
-            "port": 8889,
+            "port": jport,
         }
     except Exception:
         checks["jupyter"] = {"ok": False, "port": 8889}
@@ -815,6 +854,12 @@ async def health_detailed():
         "checks": checks,
         "slices": slices_info,
     }
+    # Which rulebook is in force (app/policy). If it did not load, no assistant
+    # tool is mounted, which is a degraded service.
+    from app import policy as _policy
+    result["policy_bundle"] = _policy.status()
+    if not result["policy_bundle"]["ok"]:
+        result["status"] = "degraded"
     if memory_mb is not None:
         result["memory_mb"] = memory_mb
     if disk_free_gb is not None:

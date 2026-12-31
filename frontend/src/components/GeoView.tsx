@@ -38,6 +38,11 @@ const COLOR_MEDIUM = '#ff8542'; // orange
 const COLOR_HIGH = '#e25241';   // coral
 const COLOR_NONE = '#999';      // gray (no data)
 const COLOR_LINK_DEFAULT = '#5798bc'; // primary blue
+const COLOR_LINK_CAPACITY_LOW = '#e25241';
+const COLOR_LINK_CAPACITY_MEDIUM = '#f2b01e';
+const COLOR_LINK_CAPACITY_HIGH = '#39b54a';
+
+type LinkColorMode = 'traffic' | 'capacity';
 
 /** Compute site utilization (0-1) from cores_available / cores_capacity */
 function getSiteUtilization(site: SiteInfo): number | null {
@@ -75,8 +80,53 @@ function formatBps(bits: number): string {
   return bits.toFixed(0) + ' bps';
 }
 
+function formatGbps(value: number | null | undefined): string {
+  if (value === null || value === undefined || Number.isNaN(value)) return 'Unknown';
+  return `${value} Gbps`;
+}
+
+function formatAllocatedPercent(allocated: number | null | undefined, capacity: number | null | undefined): string {
+  if (
+    allocated === null ||
+    allocated === undefined ||
+    capacity === null ||
+    capacity === undefined ||
+    capacity <= 0 ||
+    Number.isNaN(allocated) ||
+    Number.isNaN(capacity)
+  ) {
+    return 'Unknown allocated';
+  }
+  return `${((allocated / capacity) * 100).toFixed(0)}% allocated`;
+}
+
+function endpointPorts(endpoints: Array<{ site?: string | null; port?: string | null }> | undefined): string {
+  if (!endpoints || endpoints.length === 0) return 'ports unknown';
+  const ports = endpoints
+    .map((endpoint) => endpoint.port)
+    .filter((port): port is string => Boolean(port));
+  return ports.length > 0 ? ports.join(' ↔ ') : 'ports unknown';
+}
+
 /** Get link color and weight by total traffic (in + out bits/s) */
-function linkStyle(metrics: LinkMetrics | undefined): { color: string; weight: number } {
+const LINK_DASH_UNKNOWN_ALTERNATIVE = '6 6';
+
+export function linkStyle(
+  metrics: LinkMetrics | undefined,
+  colorMode: LinkColorMode,
+  availableBandwidth: number | null | undefined,
+  unknownAlternative = false,
+): { color: string; weight: number; dashArray?: string } {
+  if (colorMode === 'capacity') {
+    if (availableBandwidth === null || availableBandwidth === undefined || Number.isNaN(availableBandwidth)) {
+      return { color: COLOR_NONE, weight: 3 };
+    }
+    // Dashed: a parallel link of unknown capacity might carry more than the color says.
+    const dashArray = unknownAlternative ? LINK_DASH_UNKNOWN_ALTERNATIVE : undefined;
+    if (availableBandwidth < 25) return { color: COLOR_LINK_CAPACITY_LOW, weight: 4, dashArray };
+    if (availableBandwidth < 100) return { color: COLOR_LINK_CAPACITY_MEDIUM, weight: 4, dashArray };
+    return { color: COLOR_LINK_CAPACITY_HIGH, weight: 4, dashArray };
+  }
   if (!metrics) return { color: COLOR_LINK_DEFAULT, weight: 2 };
   const totalIn = sumBits(metrics.a_to_b_in) + sumBits(metrics.b_to_a_in);
   const totalOut = sumBits(metrics.a_to_b_out) + sumBits(metrics.b_to_a_out);
@@ -87,7 +137,7 @@ function linkStyle(metrics: LinkMetrics | undefined): { color: string; weight: n
 }
 
 /** Legend overlay component rendered inside the MapContainer */
-function MapLegend() {
+function MapLegend({ colorMode }: { colorMode: LinkColorMode }) {
   return (
     <div className="geo-legend">
       <div className="geo-legend-section">
@@ -110,19 +160,46 @@ function MapLegend() {
         </div>
       </div>
       <div className="geo-legend-section">
-        <span className="geo-legend-title">Link Traffic</span>
-        <div className="geo-legend-item">
-          <span className="geo-legend-line" style={{ background: COLOR_LINK_DEFAULT, height: 2 }} />
-          <span>Low (&lt;1G)</span>
-        </div>
-        <div className="geo-legend-item">
-          <span className="geo-legend-line" style={{ background: COLOR_MEDIUM, height: 3 }} />
-          <span>Medium (1-10G)</span>
-        </div>
-        <div className="geo-legend-item">
-          <span className="geo-legend-line" style={{ background: COLOR_HIGH, height: 5 }} />
-          <span>High (&gt;10G)</span>
-        </div>
+        <span className="geo-legend-title">{colorMode === 'traffic' ? 'Link Traffic' : 'Reservable (one link)'}</span>
+        {colorMode === 'traffic' ? (
+          <>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_LINK_DEFAULT, height: 2 }} />
+              <span>Low (&lt;1G)</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_MEDIUM, height: 3 }} />
+              <span>Medium (1-10G)</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_HIGH, height: 5 }} />
+              <span>High (&gt;10G)</span>
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_LINK_CAPACITY_LOW, height: 4 }} />
+              <span>&lt;25 Gbps</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_LINK_CAPACITY_MEDIUM, height: 4 }} />
+              <span>25-99 Gbps</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_LINK_CAPACITY_HIGH, height: 4 }} />
+              <span>&ge;100 Gbps</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line" style={{ background: COLOR_NONE, height: 4 }} />
+              <span>Unknown</span>
+            </div>
+            <div className="geo-legend-item">
+              <span className="geo-legend-line geo-legend-line-dashed" style={{ color: COLOR_LINK_CAPACITY_MEDIUM, height: 4 }} />
+              <span>Dashed: a parallel link of unknown capacity may carry more</span>
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -186,6 +263,7 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
   const [showSliceLinks, setShowSliceLinks] = useState(true);
   const [showChameleonSites, setShowChameleonSites] = useState(true);
   const [showChameleonInstances, setShowChameleonInstances] = useState(true);
+  const [linkColorMode, setLinkColorMode] = useState<LinkColorMode>('traffic');
   const [detailCollapsed, setDetailCollapsed] = useState(false);
   const [mapDark, setMapDark] = useState(() => localStorage.getItem('map-theme') === 'dark');
   const mapKeyRef = useRef(`geo-map-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -249,12 +327,12 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
   }
 
   // Build backbone links from API data (with metrics key for styling)
-  const infraLinks: { from: SiteInfo; to: SiteInfo; metricsKey: string }[] = [];
+  const infraLinks: { from: SiteInfo; to: SiteInfo; metricsKey: string; data: LinkInfo }[] = [];
   if (showInfraLinks) {
     for (const link of links) {
       const sA = siteLookup.get(link.site_a);
       const sB = siteLookup.get(link.site_b);
-      if (sA && sB) infraLinks.push({ from: sA, to: sB, metricsKey: `${link.site_a}-${link.site_b}` });
+      if (sA && sB) infraLinks.push({ from: sA, to: sB, metricsKey: `${link.site_a}-${link.site_b}`, data: link });
     }
   }
 
@@ -273,6 +351,16 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
                 <input type="checkbox" checked={showInfraLinks} onChange={(e) => setShowInfraLinks(e.target.checked)} />
                 Links
                 {linksLoading && <span className="geo-loading-indicator"> (loading...)</span>}
+              </label>
+              <label title="Choose what colors infrastructure links represent">
+                Color by:
+                <select
+                  value={linkColorMode}
+                  onChange={(e) => setLinkColorMode(e.target.value as LinkColorMode)}
+                >
+                  <option value="traffic">Traffic</option>
+                  <option value="capacity">Capacity</option>
+                </select>
               </label>
             </div>
           )}
@@ -324,7 +412,7 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
           {/* Infrastructure backbone links (colored/weighted by traffic) */}
           {infraLinks.map((link, i) => {
             const lm = linkMetricsCache[link.metricsKey];
-            const ls = linkStyle(lm);
+            const ls = linkStyle(lm, linkColorMode, link.data.max_reservable_bandwidth, !!link.data.unknown_alternative);
             return (
               <Polyline
                 key={`infra-${i}`}
@@ -336,6 +424,7 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
                   color: ls.color,
                   weight: ls.weight,
                   opacity: 0.5,
+                  dashArray: ls.dashArray,
                 }}
                 eventHandlers={{
                   click: () => onNodeClick({
@@ -343,12 +432,38 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
                     name: `${link.from.name} — ${link.to.name}`,
                     site_a: link.from.name,
                     site_b: link.to.name,
+                    bandwidth: link.data.bandwidth !== null && link.data.bandwidth !== undefined ? String(link.data.bandwidth) : '',
+                    available_bandwidth: link.data.available_bandwidth !== null && link.data.available_bandwidth !== undefined ? String(link.data.available_bandwidth) : '',
+                    allocated_bandwidth: link.data.allocated_bandwidth !== null && link.data.allocated_bandwidth !== undefined ? String(link.data.allocated_bandwidth) : '',
+                    min_available_bandwidth: link.data.min_available_bandwidth !== null && link.data.min_available_bandwidth !== undefined ? String(link.data.min_available_bandwidth) : '',
+                    max_reservable_bandwidth: link.data.max_reservable_bandwidth !== null && link.data.max_reservable_bandwidth !== undefined ? String(link.data.max_reservable_bandwidth) : '',
+                    unknown_alternative: link.data.unknown_alternative ? 'true' : '',
+                    layer: link.data.layer || '',
+                    links_json: JSON.stringify(link.data.links || []),
                   }),
                 }}
               >
                 <Tooltip sticky>
                   <span style={{ fontSize: 12 }}>
                     <strong>{link.from.name} — {link.to.name}</strong>
+                    <br />Capacity {formatGbps(link.data.bandwidth)} · Available {formatGbps(link.data.available_bandwidth)} ({formatAllocatedPercent(link.data.allocated_bandwidth, link.data.bandwidth)})
+                    <br />Reservable on one link: {formatGbps(link.data.max_reservable_bandwidth)}
+                    {(link.data.links || []).some((l) => typeof l.port_speed === 'number' && typeof l.bandwidth === 'number' && l.port_speed < l.bandwidth) && (
+                      <><br />⚠ A port is slower than the advertised capacity; its reservable bandwidth is unknown</>
+                    )}
+                    {link.data.unknown_alternative && (
+                      <><br />⚠ A parallel link has unknown capacity; one reservation might get more</>
+                    )}
+                    {link.data.links && link.data.links.length > 1 && (
+                      <>
+                        <br />Parallel links:
+                        {link.data.links.map((physicalLink, idx) => (
+                          <React.Fragment key={`${physicalLink.name || 'link'}-${idx}`}>
+                            <br />• {(physicalLink.name || `Link ${idx + 1}`)} — {endpointPorts(physicalLink.endpoints)}
+                          </React.Fragment>
+                        ))}
+                      </>
+                    )}
                     {lm ? (
                       <>
                         <br />In: {formatBps(sumBits(lm.a_to_b_in) + sumBits(lm.b_to_a_in))}
@@ -567,7 +682,7 @@ export default React.memo(function GeoView({ sliceData, selectedElement, onNodeC
             </Polyline>
           ))}
         </MapContainer>
-        {showInfraSites && <MapLegend />}
+        {showInfraSites && <MapLegend colorMode={linkColorMode} />}
       </div>
 
       {/* Detail panel on the right (hidden when external panels handle it) */}

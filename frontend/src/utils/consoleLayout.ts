@@ -236,13 +236,13 @@ export function removeTabFromTree(root: LayoutNode, tabId: string): LayoutNode |
   return { ...root, children: newChildren, sizes: adjustedSizes };
 }
 
-export function addTabToFirstLeaf(root: LayoutNode, tabId: string): LayoutNode {
+export function addTabToFirstLeaf(root: LayoutNode, tabId: string, activate = false): LayoutNode {
   if (root.type === 'leaf') {
-    return { ...root, tabIds: [...root.tabIds, tabId] };
+    return { ...root, tabIds: [...root.tabIds, tabId], ...(activate ? { activeTabId: tabId } : {}) };
   }
   return {
     ...root,
-    children: [addTabToFirstLeaf(root.children[0], tabId), ...root.children.slice(1)],
+    children: [addTabToFirstLeaf(root.children[0], tabId, activate), ...root.children.slice(1)],
   };
 }
 

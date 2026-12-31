@@ -198,3 +198,23 @@ class TestInfrastructureMetricsIntent:
 
     def test_slice_intents_are_untouched(self):
         assert detect_intent("my slices")[0] == "list_slices"
+
+
+class TestPronounIsNotAName:
+    """2026-12-22 on beelink: "... then submit it." became submit_slice(slice_name="it")."""
+
+    @pytest.mark.parametrize("message", [
+        "Create a slice named gate-test-3 with one small VM at any available site, then submit it.",
+        "submit it",
+        "delete this",
+        "deploy them please",
+        "refresh that",
+    ])
+    def test_a_pronoun_is_not_taken_as_a_slice_name(self, message):
+        tool, args, _ = detect_intent(message)
+        assert args.get("slice_name", "").lower() not in {"it", "this", "them", "that", "please"}
+        assert tool not in {"submit_slice", "delete_slice", "refresh_slice"} or args.get("slice_name")
+
+    def test_a_real_name_still_matches(self):
+        assert detect_intent("submit gate-test-3") == ("submit_slice", {"slice_name": "gate-test-3"}, "medium")
+        assert detect_intent("delete slice exp1")[1] == {"slice_name": "exp1"}
